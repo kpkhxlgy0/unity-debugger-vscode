@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Prevent `stackTrace` requests from acquiring the session lock or walking
+  backtraces while the target is running, transitioning through `stepInTargets`,
+  or already exited, and discard stale frames when the stop epoch changes
+  mid-walk.
+- Bound debugger inspection and evaluation requests with a shared timeout
+  budget and isolate stalled sessions by transitioning the backend to a faulted
+  state, attempting a bounded force-disconnect, rejecting subsequent requests
+  immediately, and emitting a single `terminated` sequence after the response
+  and diagnostic notice.
+- Emit standard DAP `continued` events after execution-control resumes
+  (`continue`, `next`, `stepIn`, `stepOut`), ordered after the control response
+  and guarded by execution-epoch tracking against stale or failed resumes.
+
 ## 0.3.3 - 2026-10-19
 
 User-visible alignment with Microsoft's Visual Studio Tools for Unity for VS Code
