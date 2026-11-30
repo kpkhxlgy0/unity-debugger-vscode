@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 
 namespace UnityDebugger.Adapter.Backend
@@ -405,7 +406,7 @@ namespace UnityDebugger.Adapter.Backend
         public BackendBoundBreakpoint Breakpoint { get; }
     }
 
-    internal sealed class DebuggerBackendException : Exception
+    internal class DebuggerBackendException : Exception
     {
         public DebuggerBackendException(string message)
             : base(message)
@@ -414,9 +415,207 @@ namespace UnityDebugger.Adapter.Backend
 
         public DebuggerBackendException(
             string message,
-            Exception innerException)
+            Exception? innerException)
             : base(message, innerException)
         {
+        }
+    }
+
+    internal enum ForceDisconnectOutcome
+    {
+        Succeeded,
+        AlreadyDisconnected,
+        Failed,
+        TimedOut,
+    }
+
+    internal sealed class BackendFaultedException : DebuggerBackendException
+    {
+        public BackendFaultedException(
+            string operation,
+            ForceDisconnectOutcome disconnectOutcome,
+            bool triggeredIsolation,
+            string? message = null,
+            Exception? innerException = null)
+            : base(
+                message ??
+                    $"Debugger backend faulted during {operation} ({disconnectOutcome}).",
+                innerException)
+        {
+            Operation = operation ?? string.Empty;
+            DisconnectOutcome = disconnectOutcome;
+            TriggeredIsolation = triggeredIsolation;
+        }
+
+        public string Operation { get; }
+        public ForceDisconnectOutcome DisconnectOutcome { get; }
+        public bool TriggeredIsolation { get; }
+    }
+
+    internal readonly struct InspectionTimeoutBudget
+    {
+        public const int DefaultThreadsTimeoutMilliseconds = 6000;
+        public const int DefaultInspectionTimeoutMilliseconds = 10000;
+        public const int MaxEvaluationCancelGraceMilliseconds = 1500;
+        public const int MaxForceDisconnectTimeoutMilliseconds = 750;
+        public const int MaxFaultedCleanupTimeoutMilliseconds = 250;
+        public const int DefaultUnityInvokeTimeoutMilliseconds = 2000;
+
+        private readonly Stopwatch stopwatch;
+        private readonly int operationTimeoutMilliseconds;
+        private readonly int evaluationCancelGraceMilliseconds;
+        private readonly int forceDisconnectTimeoutMilliseconds;
+        private readonly int faultedCleanupTimeoutMilliseconds;
+        private readonly int totalDeadlineMilliseconds;
+
+        private InspectionTimeoutBudget(
+            Stopwatch stopwatch,
+            int operationTimeoutMilliseconds,
+            int evaluationCancelGraceMilliseconds,
+            int forceDisconnectTimeoutMilliseconds,
+            int faultedCleanupTimeoutMilliseconds)
+        {
+            this.stopwatch = stopwatch;
+            this.operationTimeoutMilliseconds =
+                Math.Max(1, operationTimeoutMilliseconds);
+            this.evaluationCancelGraceMilliseconds =
+                Math.Max(0, evaluationCancelGraceMilliseconds);
+            this.forceDisconnectTimeoutMilliseconds =
+                Math.Max(1, forceDisconnectTimeoutMilliseconds);
+            this.faultedCleanupTimeoutMilliseconds =
+                Math.Max(0, faultedCleanupTimeoutMilliseconds);
+            totalDeadlineMilliseconds =
+                this.operationTimeoutMilliseconds +
+                this.evaluationCancelGraceMilliseconds +
+                this.forceDisconnectTimeoutMilliseconds +
+                this.faultedCleanupTimeoutMilliseconds;
+        }
+
+        public int OperationTimeoutMilliseconds => operationTimeoutMilliseconds;
+        public int TotalDeadlineMilliseconds => totalDeadlineMilliseconds;
+        public int ElapsedMilliseconds =>
+            (int)Math.Min(int.MaxValue, stopwatch.ElapsedMilliseconds);
+
+        public int RemainingOperationMilliseconds =>
+            Math.Max(0, operationTimeoutMilliseconds - ElapsedMilliseconds);
+
+        public int RemainingTotalMilliseconds =>
+            Math.Max(0, totalDeadlineMilliseconds - ElapsedMilliseconds);
+
+        public int RemainingCancelGraceMilliseconds
+        {
+            get
+            {
+                if (evaluationCancelGraceMilliseconds <= 0)
+                    return 0;
+                var reserveForIsolation =
+                    forceDisconnectTimeoutMilliseconds +
+                    faultedCleanupTimeoutMilliseconds;
+                var availableBeforeIsolation =
+                    totalDeadlineMilliseconds -
+                    reserveForIsolation -
+                    ElapsedMilliseconds;
+                if (availableBeforeIsolation <= 0)
+                    return 0;
+                return Math.Min(
+                    evaluationCancelGraceMilliseconds,
+                    availableBeforeIsolation);
+            }
+        }
+
+        public int RemainingForceDisconnectMilliseconds
+        {
+            get
+            {
+                var available =
+                    totalDeadlineMilliseconds -
+                    faultedCleanupTimeoutMilliseconds -
+                    ElapsedMilliseconds;
+                if (available <= 0)
+                    return Math.Min(
+                        forceDisconnectTimeoutMilliseconds,
+                        Math.Max(1, RemainingTotalMilliseconds));
+                return Math.Min(
+                    forceDisconnectTimeoutMilliseconds,
+                    available);
+            }
+        }
+
+        public int RemainingFaultedCleanupMilliseconds
+        {
+            get
+            {
+                if (faultedCleanupTimeoutMilliseconds <= 0)
+                    return 0;
+                return Math.Min(
+                    faultedCleanupTimeoutMilliseconds,
+                    RemainingTotalMilliseconds);
+            }
+        }
+
+        public int GetNestedOperationTimeoutMilliseconds(int capMilliseconds)
+        {
+            var remaining = RemainingOperationMilliseconds;
+            if (remaining <= 0)
+                return 0;
+            return Math.Min(Math.Max(1, capMilliseconds), remaining);
+        }
+
+        public static InspectionTimeoutBudget CreateForThreads(
+            int? timeoutMilliseconds = null,
+            int forceDisconnectTimeoutMilliseconds =
+                MaxForceDisconnectTimeoutMilliseconds,
+            int faultedCleanupTimeoutMilliseconds =
+                MaxFaultedCleanupTimeoutMilliseconds)
+        {
+            var operationMs =
+                timeoutMilliseconds.HasValue && timeoutMilliseconds.Value > 0
+                    ? timeoutMilliseconds.Value
+                    : DefaultThreadsTimeoutMilliseconds;
+            return new InspectionTimeoutBudget(
+                Stopwatch.StartNew(),
+                operationMs,
+                0,
+                forceDisconnectTimeoutMilliseconds,
+                faultedCleanupTimeoutMilliseconds);
+        }
+
+        public static InspectionTimeoutBudget CreateForInspection(
+            int timeoutMilliseconds,
+            int forceDisconnectTimeoutMilliseconds =
+                MaxForceDisconnectTimeoutMilliseconds,
+            int faultedCleanupTimeoutMilliseconds =
+                MaxFaultedCleanupTimeoutMilliseconds)
+        {
+            var operationMs = timeoutMilliseconds > 0
+                ? timeoutMilliseconds
+                : DefaultInspectionTimeoutMilliseconds;
+            return new InspectionTimeoutBudget(
+                Stopwatch.StartNew(),
+                operationMs,
+                0,
+                forceDisconnectTimeoutMilliseconds,
+                faultedCleanupTimeoutMilliseconds);
+        }
+
+        public static InspectionTimeoutBudget CreateForEvaluation(
+            int timeoutMilliseconds,
+            int cancelGraceMilliseconds =
+                MaxEvaluationCancelGraceMilliseconds,
+            int forceDisconnectTimeoutMilliseconds =
+                MaxForceDisconnectTimeoutMilliseconds,
+            int faultedCleanupTimeoutMilliseconds =
+                MaxFaultedCleanupTimeoutMilliseconds)
+        {
+            var operationMs = timeoutMilliseconds > 0
+                ? timeoutMilliseconds
+                : DefaultInspectionTimeoutMilliseconds;
+            return new InspectionTimeoutBudget(
+                Stopwatch.StartNew(),
+                operationMs,
+                cancelGraceMilliseconds,
+                forceDisconnectTimeoutMilliseconds,
+                faultedCleanupTimeoutMilliseconds);
         }
     }
 

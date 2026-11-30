@@ -15,6 +15,7 @@ namespace UnityDebugger.Adapter.Backend
         event EventHandler? Terminated;
 
         bool IsAttached { get; }
+        bool IsFaulted { get; }
         void Attach(AttachTarget target);
         void Disconnect();
         IReadOnlyList<BackendThread> GetThreads();

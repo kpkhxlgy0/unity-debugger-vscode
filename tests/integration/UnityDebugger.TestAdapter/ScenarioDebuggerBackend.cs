@@ -39,6 +39,7 @@ namespace UnityDebugger.TestAdapter
         }
 
         public bool IsAttached { get; private set; }
+        public bool IsFaulted => false;
         public int DisposeCount { get; private set; }
 
         public void Attach(AttachTarget attachTarget)

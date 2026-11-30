@@ -50,6 +50,7 @@ namespace UnityDebugger.Adapter.Tests.Fakes
             new List<ExceptionBreakMode>();
 
         public bool IsAttached { get; private set; }
+        public bool IsFaulted { get; set; }
         public bool BindAsPending { get; set; }
         public bool RejectBreakpoint { get; set; }
         public bool RaiseBoundBreakpointBeforeBindReturns { get; set; }

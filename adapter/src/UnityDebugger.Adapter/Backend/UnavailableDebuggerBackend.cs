@@ -19,6 +19,7 @@ namespace UnityDebugger.Adapter.Backend
 #pragma warning restore CS0067
 
         public bool IsAttached => false;
+        public bool IsFaulted => false;
 
         public void Attach(AttachTarget target)
         {

@@ -33,7 +33,8 @@ namespace UnityDebugger.Adapter.Dap
         private BreakpointManager? breakpointManager;
         private FunctionBreakpointManager? functionBreakpointManager;
         private SourceMapper? sourceMapper;
-        private bool terminatedSent;
+        private int terminatedSent;
+        private int faultedNoticeSent;
 
         public UnityDebugSession(Func<IDebuggerBackend> backendFactory)
             : this(backendFactory, null)
@@ -137,6 +138,11 @@ namespace UnityDebugger.Adapter.Dap
                 ReleaseBackend();
                 SendErrorResponse(response, 2003, exception.Message);
             }
+            catch (BackendFaultedException faulted)
+            {
+                SendErrorResponse(response, 2004, faulted.Message);
+                HandleFaultedBackend(faulted);
+            }
             catch (DebuggerBackendException exception)
             {
                 ReleaseBackend();
@@ -197,11 +203,22 @@ namespace UnityDebugger.Adapter.Dap
                 return;
             }
 
-            var managed = functionBreakpointManager.Replace(requested);
-            SendResponse(
-                response,
-                new DapSetFunctionBreakpointsResponseBody(
-                    managed.Select(ToDapFunctionBreakpoint)));
+            try
+            {
+                var managed = functionBreakpointManager.Replace(requested);
+                SendResponse(
+                    response,
+                    new DapSetFunctionBreakpointsResponseBody(
+                        managed.Select(ToDapFunctionBreakpoint)));
+            }
+            catch (BackendFaultedException faulted)
+            {
+                SendErrorResponse(
+                    response,
+                    2013,
+                    "Function breakpoint update failed.");
+                HandleFaultedBackend(faulted);
+            }
         }
 
         public override void StepInTargets(
@@ -224,6 +241,21 @@ namespace UnityDebugger.Adapter.Dap
                 SendResponse(
                     response,
                     new StepInTargetsResponseBody(targets));
+            }
+            catch (BackendFaultedException faulted)
+            {
+                SendResponse(
+                    response,
+                    new StepInTargetsResponseBody(
+                        Array.Empty<StepInTarget>()));
+                HandleFaultedBackend(faulted);
+            }
+            catch (OperationCanceledException)
+            {
+                SendResponse(
+                    response,
+                    new StepInTargetsResponseBody(
+                        Array.Empty<StepInTarget>()));
             }
             catch (Exception exception)
                 when (IsInspectionFailure(exception))
@@ -278,6 +310,21 @@ namespace UnityDebugger.Adapter.Dap
                     response,
                     new GotoTargetsResponseBody(targets));
             }
+            catch (BackendFaultedException faulted)
+            {
+                SendResponse(
+                    response,
+                    new GotoTargetsResponseBody(
+                        Array.Empty<GotoTarget>()));
+                HandleFaultedBackend(faulted);
+            }
+            catch (OperationCanceledException)
+            {
+                SendResponse(
+                    response,
+                    new GotoTargetsResponseBody(
+                        Array.Empty<GotoTarget>()));
+            }
             catch (Exception exception)
                 when (IsInspectionFailure(exception))
             {
@@ -310,6 +357,14 @@ namespace UnityDebugger.Adapter.Dap
             catch (NotSupportedException)
             {
                 SendResponse(response);
+            }
+            catch (BackendFaultedException faulted)
+            {
+                SendErrorResponse(
+                    response,
+                    2034,
+                    "Goto request failed.");
+                HandleFaultedBackend(faulted);
             }
             catch (Exception exception)
                 when (IsControlFailure(exception))
@@ -387,6 +442,11 @@ namespace UnityDebugger.Adapter.Dap
                         result.TypeName,
                         ToDapHandle(result.VariablesReference)));
             }
+            catch (BackendFaultedException faulted)
+            {
+                SendResponse(response);
+                HandleFaultedBackend(faulted);
+            }
             catch (OperationCanceledException)
             {
                 SendResponse(response);
@@ -449,6 +509,14 @@ namespace UnityDebugger.Adapter.Dap
             {
                 value.ConfigureExceptions(mode);
                 SendResponse(response);
+            }
+            catch (BackendFaultedException faulted)
+            {
+                SendErrorResponse(
+                    response,
+                    2031,
+                    "Could not configure exception breakpoints.");
+                HandleFaultedBackend(faulted);
             }
             catch (Exception exception)
                 when (IsInspectionFailure(exception))
@@ -514,15 +582,26 @@ namespace UnityDebugger.Adapter.Dap
                 }
             }
 
-            var managed = breakpointManager.ReplaceForSource(
-                sourcePath,
-                requested);
-            var dapSource = ToBreakpointSource(sourcePath);
-            SendResponse(
-                response,
-                new DapSetBreakpointsResponseBody(
-                    managed.Select(
-                        item => ToDapBreakpoint(item, dapSource))));
+            try
+            {
+                var managed = breakpointManager.ReplaceForSource(
+                    sourcePath,
+                    requested);
+                var dapSource = ToBreakpointSource(sourcePath);
+                SendResponse(
+                    response,
+                    new DapSetBreakpointsResponseBody(
+                        managed.Select(
+                            item => ToDapBreakpoint(item, dapSource))));
+            }
+            catch (BackendFaultedException faulted)
+            {
+                SendErrorResponse(
+                    response,
+                    2010,
+                    "Breakpoint update failed.");
+                HandleFaultedBackend(faulted);
+            }
         }
 
         public override void Continue(
@@ -582,6 +661,14 @@ namespace UnityDebugger.Adapter.Dap
             {
                 value.Pause(threadId);
                 SendResponse(response);
+            }
+            catch (BackendFaultedException faulted)
+            {
+                SendErrorResponse(
+                    response,
+                    2032,
+                    "Pause request failed.");
+                HandleFaultedBackend(faulted);
             }
             catch (Exception exception)
                 when (IsControlFailure(exception))
@@ -666,6 +753,11 @@ namespace UnityDebugger.Adapter.Dap
                         dapFrames,
                         dapFrames.Count));
             }
+            catch (BackendFaultedException faulted)
+            {
+                SendEmptyStackTrace(response);
+                HandleFaultedBackend(faulted, dapThreadId);
+            }
             catch (OperationCanceledException)
             {
                 SafeWriteDiagnostic(
@@ -717,6 +809,11 @@ namespace UnityDebugger.Adapter.Dap
                 }
                 SendResponse(response, new ScopesResponseBody(scopes));
             }
+            catch (BackendFaultedException faulted)
+            {
+                SendEmptyScopes(response);
+                HandleFaultedBackend(faulted);
+            }
             catch (OperationCanceledException)
             {
                 SendEmptyScopes(response);
@@ -759,6 +856,11 @@ namespace UnityDebugger.Adapter.Dap
                     response,
                     new VariablesResponseBody(dapVariables));
             }
+            catch (BackendFaultedException faulted)
+            {
+                SendEmptyVariables(response);
+                HandleFaultedBackend(faulted);
+            }
             catch (OperationCanceledException)
             {
                 SendEmptyVariables(response);
@@ -787,6 +889,21 @@ namespace UnityDebugger.Adapter.Dap
                 SendResponse(
                     response,
                     new ThreadsResponseBody(threads));
+            }
+            catch (BackendFaultedException faulted)
+            {
+                SendInspectionFailure(response);
+                HandleFaultedBackend(faulted);
+            }
+            catch (OperationCanceledException)
+            {
+                SafeWriteDiagnostic(
+                    "threads.timeout",
+                    new Dictionary<string, object>
+                    {
+                        ["eventCount"] = 0,
+                    });
+                SendInspectionFailure(response);
             }
             catch (Exception exception)
                 when (IsInspectionFailure(exception))
@@ -844,6 +961,11 @@ namespace UnityDebugger.Adapter.Dap
                     new EvaluateResponseBody(
                         result.DisplayValue,
                         ToDapHandle(result.VariablesReference)));
+            }
+            catch (BackendFaultedException faulted)
+            {
+                SendEmptyEvaluation(response);
+                HandleFaultedBackend(faulted);
             }
             catch (OperationCanceledException)
             {
@@ -925,10 +1047,65 @@ namespace UnityDebugger.Adapter.Dap
 
         private void SendTerminatedOnce()
         {
-            if (terminatedSent)
+            if (Interlocked.Exchange(ref terminatedSent, 1) != 0)
                 return;
-            terminatedSent = true;
             SendEvent(new TerminatedEvent());
+        }
+
+        private void HandleFaultedBackend(
+            BackendFaultedException faulted,
+            int? dapThreadId = null)
+        {
+            var operation = string.IsNullOrWhiteSpace(faulted.Operation)
+                ? "unknown"
+                : faulted.Operation;
+            var fields = new Dictionary<string, object>
+            {
+                ["exceptionType"] = faulted.DisconnectOutcome.ToString(),
+                ["eventCount"] = 0,
+            };
+            if (dapThreadId.HasValue)
+                fields["threadId"] = dapThreadId.Value;
+            SafeWriteDiagnostic("inspection.faulted." + operation, fields);
+
+            if (
+                faulted.TriggeredIsolation &&
+                Interlocked.Exchange(ref faultedNoticeSent, 1) == 0)
+            {
+                SendEvent(
+                    new OutputEvent(
+                        "stderr",
+                        FormatFaultedNotice(operation, faulted.DisconnectOutcome)));
+            }
+
+            ReleaseBackend();
+            SendTerminatedOnce();
+        }
+
+        private static string FormatFaultedNotice(
+            string operation,
+            ForceDisconnectOutcome outcome)
+        {
+            if (
+                outcome == ForceDisconnectOutcome.Succeeded ||
+                outcome == ForceDisconnectOutcome.AlreadyDisconnected)
+            {
+                return $"Debugger inspection ({operation}) timed out while " +
+                    "the Mono backend remained blocked. The debugger " +
+                    "connection was forcibly closed to keep the editor " +
+                    "responsive. No process exit command was sent, but " +
+                    "target process state and execution resume could not " +
+                    "be verified. Check the Unity process and re-attach if " +
+                    "it is still running." +
+                    Environment.NewLine;
+            }
+
+            return $"Debugger inspection ({operation}) timed out and " +
+                "forcing the Mono debugger connection closed did not " +
+                $"complete ({outcome}). Ending this debug session to keep " +
+                "the editor responsive; target process state could not be " +
+                "verified." +
+                Environment.NewLine;
         }
 
         private void OnStopped(
@@ -1180,6 +1357,8 @@ namespace UnityDebugger.Adapter.Dap
 
         private void OnTerminated(object sender, EventArgs arguments)
         {
+            if (backend?.IsFaulted == true)
+                return;
             ReleaseBackend();
             SendTerminatedOnce();
         }
@@ -1204,9 +1383,10 @@ namespace UnityDebugger.Adapter.Dap
             TryGetBackend(response, out value);
 
         private static bool IsInspectionFailure(Exception exception) =>
-            exception is InvalidOperationException ||
-            exception is DebuggerBackendException ||
-            exception is BackendEvaluationException;
+            !(exception is BackendFaultedException) &&
+            (exception is InvalidOperationException ||
+                exception is DebuggerBackendException ||
+                exception is BackendEvaluationException);
 
         // The client moves the selected filters into filterOptions, with an
         // empty filters array, once supportsExceptionFilterOptions is
@@ -1365,6 +1545,14 @@ namespace UnityDebugger.Adapter.Dap
                 action(value, threadId);
                 SendResponse(response, body);
             }
+            catch (BackendFaultedException faulted)
+            {
+                SendErrorResponse(
+                    response,
+                    2033,
+                    "Execution control request failed.");
+                HandleFaultedBackend(faulted);
+            }
             catch (Exception exception)
                 when (IsControlFailure(exception))
             {
@@ -1395,7 +1583,8 @@ namespace UnityDebugger.Adapter.Dap
         }
 
         private static bool IsControlFailure(Exception exception) =>
-            exception is InvalidOperationException ||
-            exception is DebuggerBackendException;
+            !(exception is BackendFaultedException) &&
+            (exception is InvalidOperationException ||
+                exception is DebuggerBackendException);
     }
 }

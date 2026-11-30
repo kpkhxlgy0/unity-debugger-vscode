@@ -29,6 +29,7 @@ namespace UnityDebugger.Adapter.Tests.Backend
 
         public bool IsRunning { get; set; } = true;
         public bool HasExited { get; set; }
+        public bool IsFaulted { get; set; }
         public IPAddress? ConnectAddress { get; private set; }
         public int ConnectPort { get; private set; }
         public int MaxConnectionAttempts { get; private set; }
@@ -74,6 +75,8 @@ namespace UnityDebugger.Adapter.Tests.Backend
             new List<BackendGotoTarget>();
         public BackendEvaluationResult? EvaluationResult { get; set; }
         public BackendSetVariableResult? SetVariableResult { get; set; }
+        public Func<IReadOnlyList<BackendThread>>? OnGetThreads { get; set; }
+        public Func<IReadOnlyList<BackendStackFrame>>? OnGetStackTrace { get; set; }
 
         public Task ConnectAsync(
             IPAddress address,
@@ -131,7 +134,8 @@ namespace UnityDebugger.Adapter.Tests.Backend
             ExceptionMode = mode;
         }
 
-        public IReadOnlyList<BackendThread> GetThreads() => Threads;
+        public IReadOnlyList<BackendThread> GetThreads() =>
+            OnGetThreads != null ? OnGetThreads() : Threads;
 
         public IReadOnlyList<BackendStackFrame> GetStackTrace(
             long threadId,
@@ -141,7 +145,7 @@ namespace UnityDebugger.Adapter.Tests.Backend
             CancellationToken cancellationToken)
         {
             GetStackTraceCount++;
-            return Frames;
+            return OnGetStackTrace != null ? OnGetStackTrace() : Frames;
         }
 
         public IReadOnlyList<BackendScope> GetScopes(

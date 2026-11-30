@@ -22,6 +22,7 @@ namespace UnityDebugger.Adapter.Backend
 
         bool IsRunning { get; }
         bool HasExited { get; }
+        bool IsFaulted { get; }
         Task ConnectAsync(
             IPAddress address,
             int port,

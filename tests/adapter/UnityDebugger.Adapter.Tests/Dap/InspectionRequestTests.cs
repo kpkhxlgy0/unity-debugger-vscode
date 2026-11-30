@@ -3,10 +3,12 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using UnityDebugger.Adapter.Backend;
 using UnityDebugger.Adapter.Dap;
+using UnityDebugger.Adapter.Diagnostics;
 using UnityDebugger.Adapter.Tests.Backend;
 using UnityDebugger.Adapter.Tests.Fakes;
 using Xunit;
@@ -658,6 +660,227 @@ namespace UnityDebugger.Adapter.Tests.Dap
             Assert.Equal(1, facade.GetStackTraceCount);
         }
 
+        [Fact]
+        public async Task Faulted_stack_trace_emits_response_then_stderr_notice_then_single_terminated_even_with_async_target_exited()
+        {
+            var workspace = FindWorkspace();
+            var facade = new FakeSoftDebuggerSessionFacade();
+            facade.Threads.Add(new BackendThread(42, "Main Thread"));
+            facade.OnGetStackTrace = () =>
+            {
+                facade.IsFaulted = true;
+                // Simulate async TargetExited arriving during ForceDisconnect.
+                facade.RaiseTargetExited();
+                throw new BackendFaultedException(
+                    "stackTrace",
+                    ForceDisconnectOutcome.Succeeded,
+                    triggeredIsolation: true,
+                    "Stack trace timed out.");
+            };
+
+            using (var logWriter = new StringWriter())
+            using (var diagnosticLog = new DiagnosticLog(
+                logWriter,
+                new PathRedactor(null, workspace)))
+            {
+                var session = new UnityDebugSession(
+                    () => new MonoDebuggingBackend(() => facade),
+                    diagnosticLog);
+
+                await RunAsync(session, Initialize(), Attach(workspace));
+                facade.IsRunning = false;
+                facade.RaiseTargetStopped(
+                    new BackendStoppedEventArgs(
+                        BackendStopReason.Breakpoint,
+                        42,
+                        null));
+                await RunAsync(session, Request("threads", new { }));
+
+                var messages = await RunAsync(
+                    session,
+                    items => items.Any(
+                        item =>
+                            OptionalText(item["type"]) == "event" &&
+                            OptionalText(item["event"]) == "terminated"),
+                    Request(
+                        "stackTrace",
+                        new { threadId = 1, startFrame = 0, levels = 20 }));
+
+                var responseIndex = FindMessageIndex(
+                    messages,
+                    item =>
+                        OptionalText(item["type"]) == "response" &&
+                        OptionalText(item["command"]) == "stackTrace");
+                var outputIndex = FindMessageIndex(
+                    messages,
+                    item =>
+                        OptionalText(item["type"]) == "event" &&
+                        OptionalText(item["event"]) == "output" &&
+                        OptionalText(item.SelectToken("body.category")) ==
+                            "stderr");
+                var terminatedIndex = FindMessageIndex(
+                    messages,
+                    item =>
+                        OptionalText(item["type"]) == "event" &&
+                        OptionalText(item["event"]) == "terminated");
+
+                Assert.Equal(1, facade.GetStackTraceCount);
+                Assert.True(responseIndex >= 0);
+                Assert.True(outputIndex > responseIndex);
+                Assert.True(terminatedIndex > outputIndex);
+
+                var stackResponse = messages[responseIndex];
+                Assert.True(Required<bool>(stackResponse["success"]));
+                Assert.Empty(
+                    (JArray)stackResponse.SelectToken("body.stackFrames")!);
+
+                var outputText = Required<string>(
+                    messages[outputIndex].SelectToken("body.output"));
+                Assert.Contains("stackTrace", outputText);
+                Assert.Contains("No process exit command was sent", outputText);
+                Assert.Contains("could not be verified", outputText);
+
+                Assert.Single(
+                    messages,
+                    item =>
+                        OptionalText(item["type"]) == "event" &&
+                        OptionalText(item["event"]) == "terminated");
+
+                var disconnectMessages = await RunAsync(
+                    session,
+                    Request("disconnect", new { }));
+                Assert.DoesNotContain(
+                    disconnectMessages,
+                    item =>
+                        OptionalText(item["type"]) == "event" &&
+                        OptionalText(item["event"]) == "terminated");
+
+                var diagnostics = logWriter.ToString();
+                Assert.Contains("inspection.faulted.stackTrace", diagnostics);
+                Assert.Contains("Succeeded", diagnostics);
+                Assert.DoesNotContain("stackTrace.result", diagnostics);
+            }
+        }
+
+        [Fact]
+        public async Task Faulted_threads_with_timed_out_force_disconnect_orders_response_output_terminated()
+        {
+            var workspace = FindWorkspace();
+            var facade = new FakeSoftDebuggerSessionFacade();
+            facade.OnGetThreads = () =>
+            {
+                facade.IsFaulted = true;
+                throw new BackendFaultedException(
+                    "threads",
+                    ForceDisconnectOutcome.TimedOut,
+                    triggeredIsolation: true,
+                    "Threads timed out.");
+            };
+
+            using (var logWriter = new StringWriter())
+            using (var diagnosticLog = new DiagnosticLog(
+                logWriter,
+                new PathRedactor(null, workspace)))
+            {
+                var session = new UnityDebugSession(
+                    () => new MonoDebuggingBackend(() => facade),
+                    diagnosticLog);
+
+                await RunAsync(session, Initialize(), Attach(workspace));
+
+                var messages = await RunAsync(
+                    session,
+                    items => items.Any(
+                        item =>
+                            OptionalText(item["type"]) == "event" &&
+                            OptionalText(item["event"]) == "terminated"),
+                    Request("threads", new { }));
+
+                var responseIndex = FindMessageIndex(
+                    messages,
+                    item =>
+                        OptionalText(item["type"]) == "response" &&
+                        OptionalText(item["command"]) == "threads");
+                var outputIndex = FindMessageIndex(
+                    messages,
+                    item =>
+                        OptionalText(item["type"]) == "event" &&
+                        OptionalText(item["event"]) == "output" &&
+                        OptionalText(item.SelectToken("body.category")) ==
+                            "stderr");
+                var terminatedIndex = FindMessageIndex(
+                    messages,
+                    item =>
+                        OptionalText(item["type"]) == "event" &&
+                        OptionalText(item["event"]) == "terminated");
+
+                Assert.True(responseIndex >= 0);
+                Assert.True(outputIndex > responseIndex);
+                Assert.True(terminatedIndex > outputIndex);
+                Assert.False(Required<bool>(messages[responseIndex]["success"]));
+
+                var outputText = Required<string>(
+                    messages[outputIndex].SelectToken("body.output"));
+                Assert.Contains("threads", outputText);
+                Assert.Contains("TimedOut", outputText);
+                Assert.Contains("could not be verified", outputText);
+
+                var diagnostics = logWriter.ToString();
+                Assert.Contains("inspection.faulted.threads", diagnostics);
+                Assert.Contains("TimedOut", diagnostics);
+            }
+        }
+
+        [Fact]
+        public async Task Normal_empty_stack_trace_while_running_is_distinguished_from_faulted_isolation()
+        {
+            var workspace = FindWorkspace();
+            var facade = new FakeSoftDebuggerSessionFacade
+            {
+                IsRunning = true,
+            };
+            facade.Threads.Add(new BackendThread(42, "Main Thread"));
+
+            using (var logWriter = new StringWriter())
+            using (var diagnosticLog = new DiagnosticLog(
+                logWriter,
+                new PathRedactor(null, workspace)))
+            {
+                var session = new UnityDebugSession(
+                    () => new MonoDebuggingBackend(() => facade),
+                    diagnosticLog);
+
+                await RunAsync(session, Initialize(), Attach(workspace));
+                await RunAsync(session, Request("threads", new { }));
+
+                var messages = await RunAsync(
+                    session,
+                    Request(
+                        "stackTrace",
+                        new { threadId = 1, startFrame = 0, levels = 20 }));
+
+                var response = Response(messages, "stackTrace");
+                Assert.True(Required<bool>(response["success"]));
+                Assert.Empty((JArray)response.SelectToken("body.stackFrames")!);
+                Assert.DoesNotContain(
+                    messages,
+                    item =>
+                        OptionalText(item["type"]) == "event" &&
+                        OptionalText(item["event"]) == "terminated");
+                Assert.DoesNotContain(
+                    messages,
+                    item =>
+                        OptionalText(item["type"]) == "event" &&
+                        OptionalText(item["event"]) == "output" &&
+                        OptionalText(item.SelectToken("body.category")) ==
+                            "stderr");
+
+                var diagnostics = logWriter.ToString();
+                Assert.Contains("stackTrace.result", diagnostics);
+                Assert.DoesNotContain("inspection.faulted.", diagnostics);
+            }
+        }
+
         private static InspectionFixture Fixture()
         {
             var workspace = FindWorkspace();
@@ -817,6 +1040,77 @@ namespace UnityDebugger.Adapter.Tests.Dap
             if (token == null)
                 throw new InvalidDataException("Required DAP field missing.");
             return token.Value<T>()!;
+        }
+
+        private static int FindMessageIndex(
+            IReadOnlyList<JObject> messages,
+            Func<JObject, bool> predicate)
+        {
+            for (var index = 0; index < messages.Count; index++)
+            {
+                if (predicate(messages[index]))
+                    return index;
+            }
+            return -1;
+        }
+
+        private static Task<IReadOnlyList<JObject>> RunAsync(
+            UnityDebugSession session,
+            params JObject[] requests) =>
+            RunAsync(session, (Func<IReadOnlyList<JObject>, bool>?)null, requests);
+
+        private static async Task<IReadOnlyList<JObject>> RunAsync(
+            UnityDebugSession session,
+            Func<IReadOnlyList<JObject>, bool>? until,
+            params JObject[] requests)
+        {
+            using (var input = new MemoryStream())
+            using (var output = new SynchronizedMemoryStream())
+            {
+                foreach (var request in requests)
+                {
+                    var json = request.ToString(Formatting.None);
+                    var body = Encoding.UTF8.GetBytes(json);
+                    var header = Encoding.ASCII.GetBytes(
+                        $"Content-Length: {body.Length}\r\n\r\n");
+                    input.Write(header, 0, header.Length);
+                    input.Write(body, 0, body.Length);
+                }
+                input.Position = 0;
+                await session.Start(input, output).ConfigureAwait(false);
+                var deadline = DateTime.UtcNow.AddSeconds(10);
+                while (true)
+                {
+                    var snapshot = ParseMessages(output.Snapshot());
+                    var hasResponses = snapshot.Count(
+                        message =>
+                            OptionalText(message["type"]) == "response") >=
+                        requests.Length;
+                    if (hasResponses && (until == null || until(snapshot)))
+                        return snapshot;
+                    Assert.True(
+                        DateTime.UtcNow < deadline,
+                        "Timed out waiting for asynchronous DAP responses. " +
+                        "Received: [" +
+                        string.Join(
+                            ", ",
+                            snapshot.Select(FormatMessageSummary)) +
+                        "]");
+                    await Task.Yield();
+                }
+            }
+        }
+
+        private static string FormatMessageSummary(JObject message)
+        {
+            var type = OptionalText(message["type"]) ?? "?";
+            var name = OptionalText(message["command"]) ??
+                OptionalText(message["event"]) ??
+                "?";
+            var success = message["success"];
+            return success == null
+                ? $"{type}:{name}"
+                : $"{type}:{name}(success={success})";
         }
 
         private static IReadOnlyList<JObject> Run(

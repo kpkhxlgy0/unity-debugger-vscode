@@ -11,8 +11,11 @@ namespace UnityDebugger.Adapter.Backend
         private const int ConnectionAttemptIntervalMilliseconds = 500;
         private readonly Func<ISoftDebuggerSessionFacade> facadeFactory;
         private ISoftDebuggerSessionFacade? facade;
+        private int faulted;
+        private int faultedOutcome =
+            (int)ForceDisconnectOutcome.AlreadyDisconnected;
         private bool disposed;
-        private bool terminatedRaised;
+        private int terminatedRaised;
 
         public MonoDebuggingBackend(
             Func<ISoftDebuggerSessionFacade> facadeFactory)
@@ -31,10 +34,17 @@ namespace UnityDebugger.Adapter.Backend
         public event EventHandler? Terminated;
 
         public bool IsAttached { get; private set; }
+        public bool IsFaulted =>
+            Volatile.Read(ref faulted) != 0 || (facade?.IsFaulted ?? false);
 
         public void Attach(AttachTarget target)
         {
             ThrowIfDisposed();
+            if (IsFaulted)
+            {
+                throw new InvalidOperationException(
+                    "Cannot reuse a faulted debugger backend.");
+            }
             if (facade != null || IsAttached)
             {
                 throw new InvalidOperationException(
@@ -64,6 +74,12 @@ namespace UnityDebugger.Adapter.Backend
                     "protocol.",
                     exception);
             }
+            catch (BackendFaultedException exception)
+            {
+                RecordFaulted(exception);
+                ReleaseFacade();
+                throw;
+            }
             catch (Exception exception)
             {
                 ReleaseFacade();
@@ -83,7 +99,7 @@ namespace UnityDebugger.Adapter.Backend
 
         public IReadOnlyList<BackendThread> GetThreads()
         {
-            return RequireAttached().GetThreads();
+            return ExecuteAttached("threads", active => active.GetThreads());
         }
 
         public IReadOnlyList<BackendStackFrame> GetStackTrace(
@@ -93,15 +109,19 @@ namespace UnityDebugger.Adapter.Backend
             int timeoutMilliseconds,
             CancellationToken cancellationToken)
         {
-            var activeFacade = RequireAttached();
-            if (activeFacade.IsRunning || activeFacade.HasExited)
-                return Array.Empty<BackendStackFrame>();
-            return activeFacade.GetStackTrace(
-                threadId,
-                startFrame,
-                levels,
-                timeoutMilliseconds,
-                cancellationToken);
+            return ExecuteAttached(
+                "stackTrace",
+                active =>
+                {
+                    if (active.IsRunning || active.HasExited)
+                        return Array.Empty<BackendStackFrame>();
+                    return active.GetStackTrace(
+                        threadId,
+                        startFrame,
+                        levels,
+                        timeoutMilliseconds,
+                        cancellationToken);
+                });
         }
 
         public IReadOnlyList<BackendScope> GetScopes(
@@ -109,10 +129,12 @@ namespace UnityDebugger.Adapter.Backend
             int timeoutMilliseconds,
             CancellationToken cancellationToken)
         {
-            return RequireAttached().GetScopes(
-                frameId,
-                timeoutMilliseconds,
-                cancellationToken);
+            return ExecuteAttached(
+                "scopes",
+                active => active.GetScopes(
+                    frameId,
+                    timeoutMilliseconds,
+                    cancellationToken));
         }
 
         public IReadOnlyList<BackendVariable> GetVariables(
@@ -120,10 +142,12 @@ namespace UnityDebugger.Adapter.Backend
             int timeoutMilliseconds,
             CancellationToken cancellationToken)
         {
-            return RequireAttached().GetVariables(
-                variablesReference,
-                timeoutMilliseconds,
-                cancellationToken);
+            return ExecuteAttached(
+                "variables",
+                active => active.GetVariables(
+                    variablesReference,
+                    timeoutMilliseconds,
+                    cancellationToken));
         }
 
         public BackendEvaluationResult? Evaluate(
@@ -132,11 +156,13 @@ namespace UnityDebugger.Adapter.Backend
             int timeoutMilliseconds,
             CancellationToken cancellationToken)
         {
-            return RequireAttached().Evaluate(
-                frameId,
-                expression,
-                timeoutMilliseconds,
-                cancellationToken);
+            return ExecuteAttached(
+                "evaluate",
+                active => active.Evaluate(
+                    frameId,
+                    expression,
+                    timeoutMilliseconds,
+                    cancellationToken));
         }
 
         public BackendSetVariableResult? SetVariable(
@@ -146,35 +172,47 @@ namespace UnityDebugger.Adapter.Backend
             int timeoutMilliseconds,
             CancellationToken cancellationToken)
         {
-            return RequireAttached().SetVariable(
-                variablesReference,
-                name,
-                expression,
-                timeoutMilliseconds,
-                cancellationToken);
+            return ExecuteAttached(
+                "setVariable",
+                active => active.SetVariable(
+                    variablesReference,
+                    name,
+                    expression,
+                    timeoutMilliseconds,
+                    cancellationToken));
         }
 
         public BackendBoundBreakpoint BindBreakpoint(
             LogicalBreakpoint breakpoint)
         {
-            return RequireAttached().BindBreakpoint(breakpoint);
+            return ExecuteAttached(
+                "setBreakpoints",
+                active => active.BindBreakpoint(breakpoint));
         }
 
         public BackendBoundBreakpoint BindFunctionBreakpoint(
             LogicalFunctionBreakpoint breakpoint)
         {
-            return RequireAttached().BindFunctionBreakpoint(breakpoint);
+            return ExecuteAttached(
+                "setFunctionBreakpoints",
+                active => active.BindFunctionBreakpoint(breakpoint));
         }
 
         public void RemoveBreakpoint(long backendBreakpointId)
         {
-            RequireAttached().RemoveBreakpoint(backendBreakpointId);
+            if (IsFaulted)
+                return;
+            ExecuteAttached(
+                "removeBreakpoint",
+                active => active.RemoveBreakpoint(backendBreakpointId));
         }
 
         public IReadOnlyList<BackendStepInTarget> GetStepInTargets(
             long frameId)
         {
-            return RequireAttached().GetStepInTargets(frameId);
+            return ExecuteAttached(
+                "stepInTargets",
+                active => active.GetStepInTargets(frameId));
         }
 
         public IReadOnlyList<BackendGotoTarget> GetGotoTargets(
@@ -182,45 +220,51 @@ namespace UnityDebugger.Adapter.Backend
             int line,
             int column)
         {
-            return RequireAttached().GetGotoTargets(
-                sourcePath,
-                line,
-                column);
+            return ExecuteAttached(
+                "gotoTargets",
+                active => active.GetGotoTargets(
+                    sourcePath,
+                    line,
+                    column));
         }
 
         public void Continue(long threadId)
         {
-            RequireAttached().Continue();
+            ExecuteAttached("continue", active => active.Continue());
         }
 
         public void Pause(long threadId)
         {
-            RequireAttached().Pause();
+            ExecuteAttached("pause", active => active.Pause());
         }
 
         public void StepIn(long threadId, long? targetId)
         {
-            RequireAttached().StepIn(threadId, targetId);
+            ExecuteAttached(
+                "stepIn",
+                active => active.StepIn(threadId, targetId));
         }
 
         public void StepOver(long threadId)
         {
-            RequireAttached().StepOver();
+            ExecuteAttached("next", active => active.StepOver());
         }
 
         public void StepOut(long threadId)
         {
-            RequireAttached().StepOut();
+            ExecuteAttached("stepOut", active => active.StepOut());
         }
 
         public void Goto(long threadId, long targetId)
         {
-            RequireAttached().Goto(threadId, targetId);
+            ExecuteAttached("goto", active => active.Goto(threadId, targetId));
         }
 
         public void ConfigureExceptions(ExceptionBreakMode mode)
         {
-            RequireAttached().ConfigureExceptions(mode);
+            ExecuteAttached(
+                "setExceptionBreakpoints",
+                active => active.ConfigureExceptions(mode));
         }
 
         public void Dispose()
@@ -253,11 +297,10 @@ namespace UnityDebugger.Adapter.Backend
 
         private void ReleaseFacade()
         {
-            var value = facade;
+            var value = Interlocked.Exchange(ref facade, null);
             if (value == null)
                 return;
 
-            facade = null;
             IsAttached = false;
             Unsubscribe(value);
             try
@@ -272,7 +315,7 @@ namespace UnityDebugger.Adapter.Backend
 
         private void OnTargetExited(object? sender, EventArgs arguments)
         {
-            if (facade == null)
+            if (IsFaulted || facade == null)
                 return;
             ReleaseFacade();
             RaiseTerminatedOnce();
@@ -282,6 +325,8 @@ namespace UnityDebugger.Adapter.Backend
             object? sender,
             BackendStoppedEventArgs arguments)
         {
+            if (IsFaulted)
+                return;
             Stopped?.Invoke(this, arguments);
         }
 
@@ -289,6 +334,8 @@ namespace UnityDebugger.Adapter.Backend
             object? sender,
             BackendThreadEventArgs arguments)
         {
+            if (IsFaulted)
+                return;
             ThreadChanged?.Invoke(this, arguments);
         }
 
@@ -296,6 +343,8 @@ namespace UnityDebugger.Adapter.Backend
             object? sender,
             BackendModuleChangedEventArgs arguments)
         {
+            if (IsFaulted)
+                return;
             ModuleChanged?.Invoke(this, arguments);
         }
 
@@ -303,6 +352,8 @@ namespace UnityDebugger.Adapter.Backend
             object? sender,
             BackendBreakpointChangedEventArgs arguments)
         {
+            if (IsFaulted)
+                return;
             BreakpointChanged?.Invoke(this, arguments);
         }
 
@@ -310,18 +361,69 @@ namespace UnityDebugger.Adapter.Backend
             object? sender,
             BackendOutputEventArgs arguments)
         {
+            if (IsFaulted)
+                return;
             Output?.Invoke(this, arguments);
         }
 
-        private ISoftDebuggerSessionFacade RequireAttached()
+        private T ExecuteAttached<T>(
+            string operation,
+            Func<ISoftDebuggerSessionFacade, T> action)
+        {
+            var active = RequireAttached(operation);
+            try
+            {
+                return action(active);
+            }
+            catch (BackendFaultedException exception)
+            {
+                RecordFaulted(exception);
+                throw;
+            }
+        }
+
+        private void ExecuteAttached(
+            string operation,
+            Action<ISoftDebuggerSessionFacade> action)
+        {
+            var active = RequireAttached(operation);
+            try
+            {
+                action(active);
+            }
+            catch (BackendFaultedException exception)
+            {
+                RecordFaulted(exception);
+                throw;
+            }
+        }
+
+        private void RecordFaulted(BackendFaultedException exception)
+        {
+            Volatile.Write(
+                ref faultedOutcome,
+                (int)exception.DisconnectOutcome);
+            Interlocked.Exchange(ref faulted, 1);
+            IsAttached = false;
+        }
+
+        private ISoftDebuggerSessionFacade RequireAttached(string operation)
         {
             ThrowIfDisposed();
-            if (!IsAttached || facade == null)
+            if (IsFaulted)
+            {
+                throw new BackendFaultedException(
+                    operation,
+                    (ForceDisconnectOutcome)Volatile.Read(ref faultedOutcome),
+                    triggeredIsolation: false);
+            }
+            var active = facade;
+            if (!IsAttached || active == null)
             {
                 throw new InvalidOperationException(
                     "The debugger backend is not attached.");
             }
-            return facade;
+            return active;
         }
 
         private void ThrowIfDisposed()
@@ -335,9 +437,8 @@ namespace UnityDebugger.Adapter.Backend
 
         private void RaiseTerminatedOnce()
         {
-            if (terminatedRaised)
+            if (Interlocked.Exchange(ref terminatedRaised, 1) != 0)
                 return;
-            terminatedRaised = true;
             Terminated?.Invoke(this, EventArgs.Empty);
         }
     }
