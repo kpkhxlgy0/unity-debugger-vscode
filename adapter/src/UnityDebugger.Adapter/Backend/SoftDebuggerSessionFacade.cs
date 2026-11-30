@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Mono.Debugger.Soft;
@@ -24,6 +25,7 @@ namespace UnityDebugger.Adapter.Backend
             new Dictionary<BreakEvent, long>();
         private readonly object evaluationResolverLock = new object();
         private readonly object controlTargetLock = new object();
+        private readonly object frameStateLock = new object();
         private readonly Dictionary<long, SoftStepInTarget> stepInTargets =
             new Dictionary<long, SoftStepInTarget>();
         private readonly Dictionary<long, SoftGotoTarget> gotoTargets =
@@ -34,6 +36,8 @@ namespace UnityDebugger.Adapter.Backend
         private long nextControlTargetId = 1;
         private ExceptionBreakMode exceptionMode;
         private BackendStopReason? expectedStopReason;
+        private int stepIntoTargetInFlight;
+        private long stopEpoch;
         private bool detachCompleted;
         private bool disposed;
         private const int ReferenceUnityInvokeTimeoutMilliseconds = 2000;
@@ -45,12 +49,16 @@ namespace UnityDebugger.Adapter.Backend
                 TargetReady?.Invoke(this, EventArgs.Empty);
             session.TargetStarted += (_, __) =>
             {
-                ClearFrames();
+                MarkExecutionTransition(
+                    resetStepIntoTarget: true,
+                    clearFrames: true);
                 TargetStarted?.Invoke(this, EventArgs.Empty);
             };
             session.TargetExited += (_, __) =>
             {
-                ClearFrames();
+                MarkExecutionTransition(
+                    resetStepIntoTarget: true,
+                    clearFrames: true);
                 TargetExited?.Invoke(this, EventArgs.Empty);
             };
             session.TargetStopped += (_, arguments) =>
@@ -100,7 +108,9 @@ namespace UnityDebugger.Adapter.Backend
         public event EventHandler? AssemblyUnloaded;
         public event EventHandler? AssemblyLoaded;
 
-        public bool IsRunning => session.IsRunning;
+        public bool IsRunning =>
+            session.IsRunning ||
+            Volatile.Read(ref stepIntoTargetInFlight) != 0;
         public bool HasExited => session.HasExited;
 
         public async Task ConnectAsync(
@@ -111,6 +121,7 @@ namespace UnityDebugger.Adapter.Backend
             CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
+            MarkExecutionTransition(resetStepIntoTarget: true);
             var completion = new TaskCompletionSource<bool>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             EventHandler<TargetEventArgs>? readyHandler = null;
@@ -162,6 +173,7 @@ namespace UnityDebugger.Adapter.Backend
             if (detachCompleted)
                 return;
             detachCompleted = true;
+            MarkExecutionTransition(resetStepIntoTarget: true);
             try
             {
                 if (session.IsConnected)
@@ -181,6 +193,7 @@ namespace UnityDebugger.Adapter.Backend
         {
             ThrowIfDisposed();
             expectedStopReason = null;
+            MarkExecutionTransition(resetStepIntoTarget: true);
             session.Continue();
         }
 
@@ -208,9 +221,31 @@ namespace UnityDebugger.Adapter.Backend
                             "The requested step target is unavailable.");
                     }
                 }
-                session.StepIntoTarget(threadId, target);
+                // SoftDebuggerSession.StepIntoTarget resumes the VM directly
+                // without calling DebuggerSession.OnRunning(), leaving
+                // session.IsRunning false until the next stop event. Mark it
+                // in-flight before resuming so a fast stop clears the flag
+                // rather than being overwritten after return.
+                lock (frameStateLock)
+                {
+                    Interlocked.Exchange(ref stepIntoTargetInFlight, 1);
+                    Interlocked.Increment(ref stopEpoch);
+                }
+                try
+                {
+                    session.StepIntoTarget(threadId, target);
+                }
+                catch
+                {
+                    lock (frameStateLock)
+                    {
+                        Interlocked.Exchange(ref stepIntoTargetInFlight, 0);
+                    }
+                    throw;
+                }
                 return;
             }
+            MarkExecutionTransition(resetStepIntoTarget: true);
             session.StepLine();
         }
 
@@ -218,6 +253,7 @@ namespace UnityDebugger.Adapter.Backend
         {
             ThrowIfDisposed();
             expectedStopReason = BackendStopReason.Step;
+            MarkExecutionTransition(resetStepIntoTarget: true);
             session.NextLine();
         }
 
@@ -225,6 +261,7 @@ namespace UnityDebugger.Adapter.Backend
         {
             ThrowIfDisposed();
             expectedStopReason = BackendStopReason.Step;
+            MarkExecutionTransition(resetStepIntoTarget: true);
             session.Finish();
         }
 
@@ -253,68 +290,156 @@ namespace UnityDebugger.Adapter.Backend
             CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
-            var thread = session.GetProcesses()
-                .SelectMany(process => process.GetThreads())
-                .FirstOrDefault(item => item.Id == threadId);
-            if (thread == null)
-            {
-                throw new InvalidOperationException(
-                    "The requested debugger thread is unavailable.");
-            }
+            return GetStackTraceCore(
+                threadId,
+                startFrame,
+                levels,
+                timeoutMilliseconds,
+                cancellationToken,
+                CanInspectStackTrace,
+                () => session.GetProcesses()
+                    .SelectMany(process => process.GetThreads())
+                    .FirstOrDefault(item => item.Id == threadId),
+                thread => thread.Backtrace);
+        }
 
-            // `thread.Backtrace` is a Mono soft-debugger query with no bound of its own. On a
-            // real Unity 2022.3.23f1 Editor it has been observed never to return, which left
-            // the DAP `stackTrace` request unanswered forever and the Call Stack panel
-            // spinning with no diagnostic - the reference adapter walked the same Editor's
-            // threads and returned 13 frames in under a tenth of a second, so the query is
-            // answerable and the difference is that nothing here bounded it.
-            //
-            // Running it on a worker and waiting a bounded time turns an unbounded hang into
-            // an ordinary cancellation, which the handler already knows how to answer. The
-            // worker is deliberately NOT joined when the wait expires: the underlying query
-            // cannot be cancelled, so waiting for it would reintroduce exactly the hang this
-            // guards against. A timed-out walk therefore costs one parked thread rather than
-            // a frozen client, and that is the trade being made here on purpose.
-            //
-            // Measured after this change, on that same Editor: the walk returns in about a
-            // tenth of a second with 14 frames whose chain is the reference's own. So moving
-            // it off the request thread did not merely bound the wait, it let the query
-            // finish, and the bound is now a guard for the case where it does not rather than
-            // the thing that fixed it. The likely reason - recorded as a hypothesis and not
-            // as a finding - is that a walk issued on the DAP request thread deadlocked
-            // against the debugger's own dispatch. Do not "simplify" this back to a direct
-            // call on the strength of the paragraphs above: the walk is fast now because it
-            // is on a worker, not despite it.
-            var backtraceTask = Task.Run(() => thread.Backtrace);
-            if (!backtraceTask.Wait(timeoutMilliseconds, cancellationToken))
-            {
-                throw new OperationCanceledException(
-                    "The stack walk did not complete within the inspection timeout.");
-            }
-
-            var backtrace = backtraceTask.Result;
-            if (backtrace == null || startFrame >= backtrace.FrameCount)
+        internal IReadOnlyList<BackendStackFrame> GetStackTraceCore<TThread>(
+            long threadId,
+            int startFrame,
+            int levels,
+            int timeoutMilliseconds,
+            CancellationToken cancellationToken,
+            Func<bool> canInspect,
+            Func<TThread?> resolveThread,
+            Func<TThread, Backtrace?> walkBacktrace,
+            Action? beforeCommit = null)
+            where TThread : class
+        {
+            var epochBeforeQuery = Volatile.Read(ref stopEpoch);
+            if (!canInspect())
                 return Array.Empty<BackendStackFrame>();
-            var first = Math.Max(0, startFrame);
-            var count = Math.Min(
-                Math.Max(0, levels),
-                backtrace.FrameCount - first);
-            var result = new List<BackendStackFrame>(count);
-            for (var index = first; index < first + count; index++)
+
+            try
             {
-                var frame = backtrace.GetFrame(index);
-                if (frame == null)
-                    continue;
-                var location = frame.SourceLocation;
-                result.Add(new BackendStackFrame(
-                    RegisterFrame(frame),
-                    threadId,
-                    location?.MethodName ?? "Managed frame",
-                    location?.FileName ?? string.Empty,
-                    Math.Max(0, location?.Line ?? 0),
-                    Math.Max(1, location?.Column ?? 1)));
+                var thread = resolveThread();
+                if (!IsSameStopSnapshot(epochBeforeQuery, canInspect))
+                    return Array.Empty<BackendStackFrame>();
+                if (thread == null)
+                {
+                    throw new InvalidOperationException(
+                        "The requested debugger thread is unavailable.");
+                }
+
+                // `thread.Backtrace` is a Mono soft-debugger query with no bound of its own. On a
+                // real Unity 2022.3.23f1 Editor it has been observed never to return, which left
+                // the DAP `stackTrace` request unanswered forever and the Call Stack panel
+                // spinning with no diagnostic - the reference adapter walked the same Editor's
+                // threads and returned 13 frames in under a tenth of a second, so the query is
+                // answerable and the difference is that nothing here bounded it.
+                //
+                // Running it on a worker and waiting a bounded time turns an unbounded hang into
+                // an ordinary cancellation, which the handler already knows how to answer. The
+                // worker is deliberately NOT joined when the wait expires: the underlying query
+                // cannot be cancelled, so waiting for it would reintroduce exactly the hang this
+                // guards against. A timed-out walk therefore costs one parked thread rather than
+                // a frozen client, and that is the trade being made here on purpose.
+                //
+                // Measured after this change, on that same Editor: the walk returns in about a
+                // tenth of a second with 14 frames whose chain is the reference's own. So moving
+                // it off the request thread did not merely bound the wait, it let the query
+                // finish, and the bound is now a guard for the case where it does not rather than
+                // the thing that fixed it. The likely reason - recorded as a hypothesis and not
+                // as a finding - is that a walk issued on the DAP request thread deadlocked
+                // against the debugger's own dispatch. Do not "simplify" this back to a direct
+                // call on the strength of the paragraphs above: the walk is fast now because it
+                // is on a worker, not despite it.
+                var backtraceTask = Task.Run(() => walkBacktrace(thread));
+                if (!backtraceTask.Wait(timeoutMilliseconds, cancellationToken))
+                {
+                    throw new OperationCanceledException(
+                        "The stack walk did not complete within the inspection timeout.");
+                }
+
+                if (!IsSameStopSnapshot(epochBeforeQuery, canInspect))
+                    return Array.Empty<BackendStackFrame>();
+
+                var backtrace = backtraceTask.Result;
+                if (backtrace == null || startFrame >= backtrace.FrameCount)
+                    return Array.Empty<BackendStackFrame>();
+                var first = Math.Max(0, startFrame);
+                var count = Math.Min(
+                    Math.Max(0, levels),
+                    backtrace.FrameCount - first);
+                var collected = new List<CollectedStackFrame>(count);
+                for (var index = first; index < first + count; index++)
+                {
+                    if (!IsSameStopSnapshot(epochBeforeQuery, canInspect))
+                        return Array.Empty<BackendStackFrame>();
+                    var frame = backtrace.GetFrame(index);
+                    if (frame == null)
+                        continue;
+                    var location = frame.SourceLocation;
+                    collected.Add(new CollectedStackFrame(
+                        frame,
+                        location?.MethodName ?? "Managed frame",
+                        location?.FileName ?? string.Empty,
+                        Math.Max(0, location?.Line ?? 0),
+                        Math.Max(1, location?.Column ?? 1)));
+                }
+
+                if (!IsSameStopSnapshot(epochBeforeQuery, canInspect))
+                    return Array.Empty<BackendStackFrame>();
+
+                beforeCommit?.Invoke();
+
+                // Lock order: frameStateLock -> storeLock (MonoObjectValueStore).
+                // Never perform SDB/Mono queries or raise external events while
+                // holding frameStateLock.
+                lock (frameStateLock)
+                {
+                    if (!IsSameStopSnapshot(epochBeforeQuery, canInspect))
+                        return Array.Empty<BackendStackFrame>();
+
+                    var result = new List<BackendStackFrame>(collected.Count);
+                    foreach (var entry in collected)
+                    {
+                        result.Add(new BackendStackFrame(
+                            RegisterFrame(entry.Frame),
+                            threadId,
+                            entry.MethodName,
+                            entry.FileName,
+                            entry.Line,
+                            entry.Column));
+                    }
+                    return result;
+                }
             }
-            return result;
+            catch (AggregateException exception)
+            {
+                var flattened = exception.Flatten();
+                var inner = flattened.InnerExceptions.Count == 1
+                    ? flattened.InnerExceptions[0]
+                    : exception.InnerException ?? exception;
+                if (inner is OperationCanceledException)
+                    ExceptionDispatchInfo.Capture(inner).Throw();
+                if (IsRunningTransitionException(
+                    inner,
+                    epochBeforeQuery,
+                    canInspect))
+                {
+                    return Array.Empty<BackendStackFrame>();
+                }
+                ExceptionDispatchInfo.Capture(inner).Throw();
+                throw;
+            }
+            catch (Exception exception)
+                when (IsRunningTransitionException(
+                    exception,
+                    epochBeforeQuery,
+                    canInspect))
+            {
+                return Array.Empty<BackendStackFrame>();
+            }
         }
 
         public IReadOnlyList<BackendScope> GetScopes(
@@ -669,7 +794,9 @@ namespace UnityDebugger.Adapter.Backend
                 }
             }
             session.Goto(threadId, target);
-            ClearFrames();
+            MarkExecutionTransition(
+                resetStepIntoTarget: true,
+                clearFrames: true);
             TargetStopped?.Invoke(
                 this,
                 new BackendStoppedEventArgs(
@@ -683,6 +810,7 @@ namespace UnityDebugger.Adapter.Backend
             if (disposed)
                 return;
             disposed = true;
+            MarkExecutionTransition(resetStepIntoTarget: true);
             Detach();
         }
 
@@ -773,7 +901,9 @@ namespace UnityDebugger.Adapter.Backend
             BackendStopReason reason)
         {
             expectedStopReason = null;
-            ClearFrames();
+            MarkExecutionTransition(
+                resetStepIntoTarget: true,
+                clearFrames: true);
             long? breakpointId = null;
             if (arguments.BreakEvent != null)
             {
@@ -895,7 +1025,75 @@ namespace UnityDebugger.Adapter.Backend
             return nextControlTargetId++;
         }
 
-        private void ClearFrames()
+        private bool CanInspectStackTrace() =>
+            !disposed &&
+            !detachCompleted &&
+            session.IsConnected &&
+            !session.HasExited &&
+            !IsRunning;
+
+        private void MarkExecutionTransition(
+            bool resetStepIntoTarget,
+            bool clearFrames = false)
+        {
+            // Lock order: frameStateLock -> storeLock / controlTargetLock.
+            // Both nested locks are pure leaf memory locks.
+            lock (frameStateLock)
+            {
+                if (resetStepIntoTarget)
+                    Interlocked.Exchange(ref stepIntoTargetInFlight, 0);
+                Interlocked.Increment(ref stopEpoch);
+                if (clearFrames)
+                    ClearFramesLocked();
+            }
+        }
+
+        private bool IsSameStopSnapshot(
+            long epochBeforeQuery,
+            Func<bool> canInspect) =>
+            Volatile.Read(ref stopEpoch) == epochBeforeQuery &&
+            canInspect();
+
+        private bool IsRunningTransitionException(
+            Exception exception,
+            long epochBeforeQuery,
+            Func<bool> canInspect)
+        {
+            if (exception is OperationCanceledException)
+                return false;
+            if (
+                exception is VMNotSuspendedException ||
+                exception is VMDisconnectedException)
+            {
+                return true;
+            }
+            return !IsSameStopSnapshot(epochBeforeQuery, canInspect);
+        }
+
+        private readonly struct CollectedStackFrame
+        {
+            public CollectedStackFrame(
+                Mono.Debugging.Client.StackFrame frame,
+                string methodName,
+                string fileName,
+                int line,
+                int column)
+            {
+                Frame = frame;
+                MethodName = methodName;
+                FileName = fileName;
+                Line = line;
+                Column = column;
+            }
+
+            public Mono.Debugging.Client.StackFrame Frame { get; }
+            public string MethodName { get; }
+            public string FileName { get; }
+            public int Line { get; }
+            public int Column { get; }
+        }
+
+        private void ClearFramesLocked()
         {
             objectValues.Clear();
             lock (controlTargetLock)

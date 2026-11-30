@@ -93,7 +93,10 @@ namespace UnityDebugger.Adapter.Backend
             int timeoutMilliseconds,
             CancellationToken cancellationToken)
         {
-            return RequireAttached().GetStackTrace(
+            var activeFacade = RequireAttached();
+            if (activeFacade.IsRunning || activeFacade.HasExited)
+                return Array.Empty<BackendStackFrame>();
+            return activeFacade.GetStackTrace(
                 threadId,
                 startFrame,
                 levels,

@@ -7,6 +7,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using UnityDebugger.Adapter.Backend;
 using UnityDebugger.Adapter.Dap;
+using UnityDebugger.Adapter.Tests.Backend;
 using UnityDebugger.Adapter.Tests.Fakes;
 using Xunit;
 
@@ -586,6 +587,75 @@ namespace UnityDebugger.Adapter.Tests.Dap
             Assert.True(fixture.Backend.ScopesCount > scopesCount);
             Assert.True(fixture.Backend.VariablesCount > variablesCount);
             Assert.True(fixture.Backend.EvaluateCount > evaluateCount);
+        }
+
+        [Fact]
+        public void Running_mono_backend_stack_trace_returns_empty_frames_and_keeps_unknown_thread_error()
+        {
+            var workspace = FindWorkspace();
+            var sourcePath = Path.Combine(
+                workspace,
+                "adapter",
+                "src",
+                "UnityDebugger.Adapter",
+                "Program.cs");
+            var facade = new FakeSoftDebuggerSessionFacade
+            {
+                IsRunning = true,
+            };
+            facade.Threads.Add(new BackendThread(42, "Main Thread"));
+            facade.Frames.Add(
+                new BackendStackFrame(
+                    3001,
+                    42,
+                    "Player.Update()",
+                    sourcePath.Replace('\\', '/'),
+                    27,
+                    3));
+            var session = new UnityDebugSession(
+                () => new MonoDebuggingBackend(() => facade));
+
+            Run(
+                session,
+                Initialize(),
+                Attach(workspace),
+                Request("threads", new { }));
+
+            var runningMessages = Run(
+                session,
+                Request(
+                    "stackTrace",
+                    new { threadId = 1, startFrame = 0, levels = 20 }));
+            var runningResponse = Response(runningMessages, "stackTrace");
+            Assert.True(Required<bool>(runningResponse["success"]));
+            Assert.Empty((JArray)runningResponse.SelectToken("body.stackFrames")!);
+            Assert.Equal(
+                0,
+                Required<int>(runningResponse.SelectToken("body.totalFrames")));
+            Assert.Equal(0, facade.GetStackTraceCount);
+
+            var unknownThreadMessages = Run(
+                session,
+                Request(
+                    "stackTrace",
+                    new { threadId = 999, startFrame = 0, levels = 20 }));
+            Assert.False(Required<bool>(
+                Response(unknownThreadMessages, "stackTrace")["success"]));
+            Assert.Equal(0, facade.GetStackTraceCount);
+
+            facade.IsRunning = false;
+            var stoppedMessages = Run(
+                session,
+                Request(
+                    "stackTrace",
+                    new { threadId = 1, startFrame = 0, levels = 20 }));
+            var stoppedResponse = Response(stoppedMessages, "stackTrace");
+            Assert.True(Required<bool>(stoppedResponse["success"]));
+            Assert.Single((JArray)stoppedResponse.SelectToken("body.stackFrames")!);
+            Assert.Equal(
+                1,
+                Required<int>(stoppedResponse.SelectToken("body.totalFrames")));
+            Assert.Equal(1, facade.GetStackTraceCount);
         }
 
         private static InspectionFixture Fixture()

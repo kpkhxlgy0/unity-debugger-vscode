@@ -50,6 +50,7 @@ namespace UnityDebugger.Adapter.Tests.Backend
         public long? LastStepInTargetId { get; private set; }
         public long? LastGotoThreadId { get; private set; }
         public long? LastGotoTargetId { get; private set; }
+        public int GetStackTraceCount { get; private set; }
         public int GetScopesCount { get; private set; }
         public int GetVariablesCount { get; private set; }
         public int EvaluateCount { get; private set; }
@@ -137,7 +138,11 @@ namespace UnityDebugger.Adapter.Tests.Backend
             int startFrame,
             int levels,
             int timeoutMilliseconds,
-            CancellationToken cancellationToken) => Frames;
+            CancellationToken cancellationToken)
+        {
+            GetStackTraceCount++;
+            return Frames;
+        }
 
         public IReadOnlyList<BackendScope> GetScopes(
             long frameId,
