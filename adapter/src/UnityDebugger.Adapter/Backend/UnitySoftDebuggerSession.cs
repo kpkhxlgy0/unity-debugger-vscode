@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using Mono.Debugger.Soft;
@@ -6,13 +7,244 @@ using Mono.Debugging.Soft;
 
 namespace UnityDebugger.Adapter.Backend
 {
+    internal enum ResumeOrigin
+    {
+        UserControl,
+        AutoException,
+        InternalDetach,
+        InternalGoto,
+    }
+
+    internal sealed class ResumeContext
+    {
+        private int emitted;
+        private long epoch;
+
+        public ResumeContext(
+            ResumeOrigin origin,
+            long threadId,
+            long epoch)
+        {
+            Origin = origin;
+            ThreadId = threadId;
+            this.epoch = epoch;
+        }
+
+        public ResumeOrigin Origin { get; }
+        public long ThreadId { get; }
+        public long Epoch => Volatile.Read(ref epoch);
+
+        public void AssignEpoch(long value)
+        {
+            if (value > 0)
+                Interlocked.CompareExchange(ref epoch, value, 0);
+        }
+
+        public bool TryMarkEmitted() =>
+            Interlocked.Exchange(ref emitted, 1) == 0;
+    }
+
     internal sealed class UnitySoftDebuggerSession : SoftDebuggerSession
     {
+        private static readonly AsyncLocal<ResumeContext?> CurrentResumeContext =
+            new AsyncLocal<ResumeContext?>();
+        [ThreadStatic]
+        private static ActiveEnqueueScope? activeEnqueueScope;
+
+        private readonly struct ActiveEnqueueScope
+        {
+            public ActiveEnqueueScope(
+                UnitySoftDebuggerSession session,
+                ResumeContext context)
+            {
+                Session = session;
+                Context = context;
+            }
+
+            public UnitySoftDebuggerSession Session { get; }
+            public ResumeContext Context { get; }
+        }
+
+        // Lock DAG (strictly acyclic):
+        //   resumeEnqueueLock -> resumeQueueLock (leaf)
+        //   resumeEnqueueLock -> DebuggerSession.slock -> actionsQueue
+        //   resumeEnqueueLock -> DebuggerSession.slock -> resumeQueueLock (sync dispatch)
+        //   DebuggerSession.slock -> resumeQueueLock (async dispatch worker)
+        // Never acquire resumeEnqueueLock inside OnContinue/OnNextLine/OnStepLine/OnFinish.
+        private readonly object resumeEnqueueLock = new object();
+        private readonly object resumeQueueLock = new object();
+        private readonly Queue<ResumeContext> pendingContinueContexts =
+            new Queue<ResumeContext>();
+        private readonly Queue<ResumeContext> pendingStepLineContexts =
+            new Queue<ResumeContext>();
+        private readonly Queue<ResumeContext> pendingNextLineContexts =
+            new Queue<ResumeContext>();
+        private readonly Queue<ResumeContext> pendingFinishContexts =
+            new Queue<ResumeContext>();
+
         private int faulted;
         private int forceDisconnectStarted;
         private int disposeStarted;
 
+        internal event Action<ResumeContext>? Resumed;
+
         internal bool IsFaulted => Volatile.Read(ref faulted) != 0;
+
+        internal void ContinueWithContext(ResumeContext context) =>
+            EnqueueAndDispatch(
+                pendingContinueContexts,
+                context,
+                () => Continue());
+
+        internal void StepLineWithContext(ResumeContext context) =>
+            EnqueueAndDispatch(
+                pendingStepLineContexts,
+                context,
+                () => StepLine());
+
+        internal void NextLineWithContext(ResumeContext context) =>
+            EnqueueAndDispatch(
+                pendingNextLineContexts,
+                context,
+                () => NextLine());
+
+        internal void FinishWithContext(ResumeContext context) =>
+            EnqueueAndDispatch(
+                pendingFinishContexts,
+                context,
+                () => Finish());
+
+        internal void StepIntoTargetWithContext(
+            long threadId,
+            SoftStepInTarget target,
+            ResumeContext context) =>
+            ExecuteWithResumeContext(
+                context,
+                () => StepIntoTarget(threadId, target));
+
+        internal void GotoWithContext(
+            long threadId,
+            SoftGotoTarget target,
+            ResumeContext context) =>
+            ExecuteWithResumeContext(
+                context,
+                () => Goto(threadId, target));
+
+        internal void BindActiveEnqueueEpoch(long epoch)
+        {
+            var scope = activeEnqueueScope;
+            if (scope.HasValue && ReferenceEquals(scope.Value.Session, this))
+                scope.Value.Context.AssignEpoch(epoch);
+        }
+
+        internal void EnqueueAndDispatch(
+            Queue<ResumeContext> queue,
+            ResumeContext context,
+            Action dispatchAction)
+        {
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+            if (dispatchAction == null)
+                throw new ArgumentNullException(nameof(dispatchAction));
+
+            lock (resumeEnqueueLock)
+            {
+                lock (resumeQueueLock)
+                {
+                    queue.Enqueue(context);
+                }
+
+                var previousEnqueue = activeEnqueueScope;
+                activeEnqueueScope = new ActiveEnqueueScope(this, context);
+                try
+                {
+                    dispatchAction();
+                }
+                catch
+                {
+                    RemovePendingContext(queue, context);
+                    throw;
+                }
+                finally
+                {
+                    activeEnqueueScope = previousEnqueue;
+                }
+            }
+        }
+
+        internal static void ExecuteWithResumeContext(
+            ResumeContext? context,
+            Action action)
+        {
+            var previous = CurrentResumeContext.Value;
+            CurrentResumeContext.Value = context;
+            try
+            {
+                action();
+            }
+            finally
+            {
+                CurrentResumeContext.Value = previous;
+            }
+        }
+
+        internal ResumeContext? DequeueContinueContextForTest() =>
+            DequeueContext(pendingContinueContexts);
+
+        internal void EnqueueContinueForTest(
+            ResumeContext context,
+            Action dispatchAction) =>
+            EnqueueAndDispatch(
+                pendingContinueContexts,
+                context,
+                dispatchAction);
+
+        internal void DispatchContinueCallbackForTest(Action baseOnContinue) =>
+            ExecuteWithResumeContext(
+                DequeueContext(pendingContinueContexts),
+                baseOnContinue);
+
+        internal void DispatchStepLineCallbackForTest(Action baseOnStepLine) =>
+            ExecuteWithResumeContext(
+                DequeueContext(pendingStepLineContexts),
+                baseOnStepLine);
+
+        internal void DispatchNextLineCallbackForTest(Action baseOnNextLine) =>
+            ExecuteWithResumeContext(
+                DequeueContext(pendingNextLineContexts),
+                baseOnNextLine);
+
+        internal void DispatchFinishCallbackForTest(Action baseOnFinish) =>
+            ExecuteWithResumeContext(
+                DequeueContext(pendingFinishContexts),
+                baseOnFinish);
+
+        internal void EnqueueStepLineForTest(
+            ResumeContext context,
+            Action dispatchAction) =>
+            EnqueueAndDispatch(
+                pendingStepLineContexts,
+                context,
+                dispatchAction);
+
+        internal void EnqueueNextLineForTest(
+            ResumeContext context,
+            Action dispatchAction) =>
+            EnqueueAndDispatch(
+                pendingNextLineContexts,
+                context,
+                dispatchAction);
+
+        internal void EnqueueFinishForTest(
+            ResumeContext context,
+            Action dispatchAction) =>
+            EnqueueAndDispatch(
+                pendingFinishContexts,
+                context,
+                dispatchAction);
+
+        internal void InvokeOnResumedForTest() =>
+            OnResumed();
 
         internal void CancelAsyncEvaluationsSynchronously()
         {
@@ -26,6 +258,7 @@ namespace UnityDebugger.Adapter.Backend
             // scheduling vm.Exit(0) against the Unity process.
             Interlocked.Exchange(ref faulted, 1);
             HasExited = true;
+            ClearPendingResumeContexts();
         }
 
         internal ForceDisconnectOutcome MarkFaultedAndForceDisconnect(
@@ -131,6 +364,7 @@ namespace UnityDebugger.Adapter.Backend
 
         public override void Dispose()
         {
+            ClearPendingResumeContexts();
             if (IsFaulted)
             {
                 HasExited = true;
@@ -144,6 +378,36 @@ namespace UnityDebugger.Adapter.Backend
             base.Dispose();
         }
 
+        protected override void OnContinue() =>
+            ExecuteWithResumeContext(
+                DequeueContext(pendingContinueContexts),
+                () => base.OnContinue());
+
+        protected override void OnStepLine() =>
+            ExecuteWithResumeContext(
+                DequeueContext(pendingStepLineContexts),
+                () => base.OnStepLine());
+
+        protected override void OnNextLine() =>
+            ExecuteWithResumeContext(
+                DequeueContext(pendingNextLineContexts),
+                () => base.OnNextLine());
+
+        protected override void OnFinish() =>
+            ExecuteWithResumeContext(
+                DequeueContext(pendingFinishContexts),
+                () => base.OnFinish());
+
+        protected override void OnResumed()
+        {
+            base.OnResumed();
+            if (IsFaulted)
+                return;
+            var context = CurrentResumeContext.Value;
+            if (context != null)
+                Resumed?.Invoke(context);
+        }
+
         protected override void OnExit()
         {
             if (IsFaulted)
@@ -152,6 +416,50 @@ namespace UnityDebugger.Adapter.Backend
                 return;
             }
             Detach();
+        }
+
+        private ResumeContext? DequeueContext(Queue<ResumeContext> queue)
+        {
+            lock (resumeQueueLock)
+            {
+                return queue.Count > 0 ? queue.Dequeue() : null;
+            }
+        }
+
+        private void RemovePendingContext(
+            Queue<ResumeContext> queue,
+            ResumeContext target)
+        {
+            lock (resumeQueueLock)
+            {
+                if (queue.Count == 0)
+                    return;
+                var retained = new List<ResumeContext>(queue.Count);
+                var removed = false;
+                while (queue.Count > 0)
+                {
+                    var item = queue.Dequeue();
+                    if (!removed && ReferenceEquals(item, target))
+                    {
+                        removed = true;
+                        continue;
+                    }
+                    retained.Add(item);
+                }
+                foreach (var item in retained)
+                    queue.Enqueue(item);
+            }
+        }
+
+        private void ClearPendingResumeContexts()
+        {
+            lock (resumeQueueLock)
+            {
+                pendingContinueContexts.Clear();
+                pendingStepLineContexts.Clear();
+                pendingNextLineContexts.Clear();
+                pendingFinishContexts.Clear();
+            }
         }
 
         internal static void ObserveLateFault(Task task)

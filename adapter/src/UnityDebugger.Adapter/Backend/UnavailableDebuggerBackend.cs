@@ -8,7 +8,7 @@ namespace UnityDebugger.Adapter.Backend
     {
 #pragma warning disable CS0067
         public event EventHandler<BackendStoppedEventArgs>? Stopped;
-        public event EventHandler? Continued;
+        public event EventHandler<BackendContinuedEventArgs>? Continued;
         public event EventHandler<BackendThreadEventArgs>? ThreadChanged;
         public event EventHandler<BackendModuleChangedEventArgs>?
             ModuleChanged;
@@ -20,6 +20,7 @@ namespace UnityDebugger.Adapter.Backend
 
         public bool IsAttached => false;
         public bool IsFaulted => false;
+        public long CurrentExecutionEpoch => 0;
 
         public void Attach(AttachTarget target)
         {

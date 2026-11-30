@@ -29,6 +29,14 @@ namespace UnityDebugger.Adapter.Dap
         private readonly ThreadIdMap threadIds = new ThreadIdMap();
         private readonly Dictionary<long, BackendExceptionInfo> exceptions =
             new Dictionary<long, BackendExceptionInfo>();
+        private readonly object executionOrderLock = new object();
+        private readonly List<DeferredLifecycleEvent> deferredLifecycleEvents =
+            new List<DeferredLifecycleEvent>();
+        private bool resumeInFlight;
+        private bool hasPendingContinuedAfterResume;
+        private bool faultedOrTerminated;
+        private long lastEmittedStopEpoch;
+        private long minAcceptedContinuedEpoch;
         private IDebuggerBackend? backend;
         private BreakpointManager? breakpointManager;
         private FunctionBreakpointManager? functionBreakpointManager;
@@ -105,7 +113,16 @@ namespace UnityDebugger.Adapter.Dap
                 var target = AttachArguments.Parse(json);
                 RedirectDiagnosticLog(AttachArguments.ParseLogFile(json));
                 var createdBackend = backendFactory();
-                backend = createdBackend;
+                lock (executionOrderLock)
+                {
+                    backend = createdBackend;
+                    resumeInFlight = false;
+                    hasPendingContinuedAfterResume = false;
+                    faultedOrTerminated = false;
+                    lastEmittedStopEpoch = 0;
+                    minAcceptedContinuedEpoch = 0;
+                    deferredLifecycleEvents.Clear();
+                }
                 Subscribe(createdBackend);
                 var breakpointIds = new BreakpointIdAllocator();
                 breakpointManager = new BreakpointManager(
@@ -993,6 +1010,7 @@ namespace UnityDebugger.Adapter.Dap
         private void Subscribe(IDebuggerBackend value)
         {
             value.Stopped += OnStopped;
+            value.Continued += OnContinued;
             value.ThreadChanged += OnThreadChanged;
             value.ModuleChanged += OnModuleChanged;
             value.Output += OnOutput;
@@ -1002,6 +1020,7 @@ namespace UnityDebugger.Adapter.Dap
         private void Unsubscribe(IDebuggerBackend value)
         {
             value.Stopped -= OnStopped;
+            value.Continued -= OnContinued;
             value.ThreadChanged -= OnThreadChanged;
             value.ModuleChanged -= OnModuleChanged;
             value.Output -= OnOutput;
@@ -1010,6 +1029,18 @@ namespace UnityDebugger.Adapter.Dap
 
         private void ReleaseBackend()
         {
+            IDebuggerBackend? value;
+            lock (executionOrderLock)
+            {
+                value = backend;
+                backend = null;
+                resumeInFlight = false;
+                hasPendingContinuedAfterResume = false;
+                lastEmittedStopEpoch = 0;
+                minAcceptedContinuedEpoch = 0;
+                deferredLifecycleEvents.Clear();
+            }
+
             threadIds.Reset();
             exceptions.Clear();
             if (breakpointManager != null)
@@ -1028,11 +1059,9 @@ namespace UnityDebugger.Adapter.Dap
                 functionBreakpointManager = null;
             }
 
-            var value = backend;
             if (value == null)
                 return;
 
-            backend = null;
             Unsubscribe(value);
             try
             {
@@ -1056,6 +1085,14 @@ namespace UnityDebugger.Adapter.Dap
             BackendFaultedException faulted,
             int? dapThreadId = null)
         {
+            lock (executionOrderLock)
+            {
+                faultedOrTerminated = true;
+                resumeInFlight = false;
+                hasPendingContinuedAfterResume = false;
+                deferredLifecycleEvents.Clear();
+            }
+
             var operation = string.IsNullOrWhiteSpace(faulted.Operation)
                 ? "unknown"
                 : faulted.Operation;
@@ -1112,6 +1149,23 @@ namespace UnityDebugger.Adapter.Dap
             object sender,
             BackendStoppedEventArgs arguments)
         {
+            lock (executionOrderLock)
+            {
+                if (
+                    !ReferenceEquals(sender, backend) ||
+                    faultedOrTerminated ||
+                    backend?.IsFaulted == true)
+                {
+                    return;
+                }
+                if (
+                    arguments.Epoch > 0 &&
+                    arguments.Epoch < lastEmittedStopEpoch)
+                {
+                    return;
+                }
+            }
+
             WriteExceptionStopDiagnostic(arguments);
             exceptions.Clear();
             if (arguments.ExceptionInfo != null)
@@ -1150,14 +1204,99 @@ namespace UnityDebugger.Adapter.Dap
                 if (logicalIds.Count > 0)
                     hitBreakpointIds = logicalIds.Distinct().ToArray();
             }
-            SendEvent(
-                new Event(
-                    "stopped",
-                    new DapStoppedEventBody(
+
+            var stopEvent = new Event(
+                "stopped",
+                new DapStoppedEventBody(
+                    dapThreadId,
+                    ToDapStopReason(arguments.Reason),
+                    arguments.Description,
+                    hitBreakpointIds));
+
+            lock (executionOrderLock)
+            {
+                if (
+                    !ReferenceEquals(sender, backend) ||
+                    faultedOrTerminated ||
+                    backend?.IsFaulted == true)
+                {
+                    return;
+                }
+                if (
+                    arguments.Epoch > 0 &&
+                    arguments.Epoch < lastEmittedStopEpoch)
+                {
+                    return;
+                }
+                if (arguments.Epoch > lastEmittedStopEpoch)
+                    lastEmittedStopEpoch = arguments.Epoch;
+                hasPendingContinuedAfterResume = false;
+                if (resumeInFlight)
+                {
+                    deferredLifecycleEvents.Add(
+                        DeferredLifecycleEvent.Stopped(
+                            stopEvent,
+                            arguments.Epoch));
+                }
+                else
+                {
+                    SendEvent(stopEvent);
+                }
+            }
+        }
+
+        private void OnContinued(
+            object sender,
+            BackendContinuedEventArgs arguments)
+        {
+            lock (executionOrderLock)
+            {
+                if (
+                    !ReferenceEquals(sender, backend) ||
+                    faultedOrTerminated ||
+                    backend?.IsFaulted == true)
+                {
+                    return;
+                }
+                if (
+                    arguments.Epoch > 0 &&
+                    arguments.Epoch < minAcceptedContinuedEpoch)
+                {
+                    return;
+                }
+                if (
+                    arguments.Epoch > 0 &&
+                    arguments.Epoch <= lastEmittedStopEpoch)
+                {
+                    return;
+                }
+                if (!hasPendingContinuedAfterResume)
+                    return;
+
+                var dapThreadId =
+                    threadIds.GetOrCreate(arguments.ThreadId);
+                var continuedEvent = new Event(
+                    "continued",
+                    new DapContinuedEventBody(
                         dapThreadId,
-                        ToDapStopReason(arguments.Reason),
-                        arguments.Description,
-                        hitBreakpointIds)));
+                        arguments.AllThreadsContinued));
+                if (resumeInFlight)
+                {
+                    // Defer Pending consumption until Flush re-validates
+                    // against the post-action minAcceptedContinuedEpoch so
+                    // an outdated deferred continued never consumes a valid
+                    // subsequent continued.
+                    deferredLifecycleEvents.Add(
+                        DeferredLifecycleEvent.Continued(
+                            continuedEvent,
+                            arguments.Epoch));
+                }
+                else
+                {
+                    hasPendingContinuedAfterResume = false;
+                    SendEvent(continuedEvent);
+                }
+            }
         }
 
         private void RedirectDiagnosticLog(string? path)
@@ -1357,8 +1496,20 @@ namespace UnityDebugger.Adapter.Dap
 
         private void OnTerminated(object sender, EventArgs arguments)
         {
-            if (backend?.IsFaulted == true)
-                return;
+            lock (executionOrderLock)
+            {
+                if (
+                    !ReferenceEquals(sender, backend) ||
+                    faultedOrTerminated ||
+                    backend?.IsFaulted == true)
+                {
+                    return;
+                }
+                faultedOrTerminated = true;
+                resumeInFlight = false;
+                hasPendingContinuedAfterResume = false;
+                deferredLifecycleEvents.Clear();
+            }
             ReleaseBackend();
             SendTerminatedOnce();
         }
@@ -1540,27 +1691,165 @@ namespace UnityDebugger.Adapter.Dap
             {
                 return;
             }
+            var completed = false;
+            lock (executionOrderLock)
+            {
+                if (
+                    ReferenceEquals(value, backend) &&
+                    !faultedOrTerminated &&
+                    !value.IsFaulted)
+                {
+                    var epochBefore = value.CurrentExecutionEpoch;
+                    resumeInFlight = true;
+                    hasPendingContinuedAfterResume = true;
+                    if (epochBefore > 0)
+                    {
+                        var candidateLowerBound = epochBefore + 1;
+                        if (candidateLowerBound > minAcceptedContinuedEpoch)
+                            minAcceptedContinuedEpoch = candidateLowerBound;
+                    }
+                }
+            }
+
             try
             {
                 action(value, threadId);
-                SendResponse(response, body);
+                var epochAfter = value.CurrentExecutionEpoch;
+                lock (executionOrderLock)
+                {
+                    resumeInFlight = false;
+                    completed = true;
+                    // Update the lower bound to the actual post-action epoch
+                    // only when no newer stopped event already advanced past it
+                    // during action (e.g., fast synchronous StepIntoTarget
+                    // emitting continued(N) + stopped(N+1) before return).
+                    if (
+                        epochAfter > minAcceptedContinuedEpoch &&
+                        epochAfter > lastEmittedStopEpoch)
+                    {
+                        minAcceptedContinuedEpoch = epochAfter;
+                    }
+                    SendResponse(response, body);
+                    FlushDeferredLifecycleEventsLocked(discardContinued: false);
+                }
             }
             catch (BackendFaultedException faulted)
             {
-                SendErrorResponse(
-                    response,
-                    2033,
-                    "Execution control request failed.");
+                lock (executionOrderLock)
+                {
+                    resumeInFlight = false;
+                    hasPendingContinuedAfterResume = false;
+                    faultedOrTerminated = true;
+                    deferredLifecycleEvents.Clear();
+                    completed = true;
+                    SendErrorResponse(
+                        response,
+                        2033,
+                        "Execution control request failed.");
+                }
                 HandleFaultedBackend(faulted);
             }
             catch (Exception exception)
                 when (IsControlFailure(exception))
             {
-                SendErrorResponse(
-                    response,
-                    2033,
-                    "Execution control request failed.");
+                lock (executionOrderLock)
+                {
+                    resumeInFlight = false;
+                    hasPendingContinuedAfterResume = false;
+                    completed = true;
+                    SendErrorResponse(
+                        response,
+                        2033,
+                        "Execution control request failed.");
+                    FlushDeferredLifecycleEventsLocked(discardContinued: true);
+                }
             }
+            finally
+            {
+                if (!completed)
+                {
+                    lock (executionOrderLock)
+                    {
+                        if (resumeInFlight)
+                        {
+                            resumeInFlight = false;
+                            hasPendingContinuedAfterResume = false;
+                            FlushDeferredLifecycleEventsLocked(
+                                discardContinued: true);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void FlushDeferredLifecycleEventsLocked(bool discardContinued)
+        {
+            if (deferredLifecycleEvents.Count == 0)
+                return;
+
+            var events = deferredLifecycleEvents.ToArray();
+            deferredLifecycleEvents.Clear();
+            if (faultedOrTerminated || backend?.IsFaulted == true)
+                return;
+
+            var sawStopped = false;
+            var emittedContinued = false;
+            foreach (var item in events)
+            {
+                if (item.IsContinued)
+                {
+                    if (
+                        discardContinued ||
+                        sawStopped ||
+                        emittedContinued ||
+                        (item.Epoch > 0 &&
+                            item.Epoch < minAcceptedContinuedEpoch))
+                    {
+                        continue;
+                    }
+                    emittedContinued = true;
+                    hasPendingContinuedAfterResume = false;
+                }
+                else
+                {
+                    sawStopped = true;
+                    hasPendingContinuedAfterResume = false;
+                }
+                SendEvent(item.DapEvent);
+            }
+        }
+
+        private readonly struct DeferredLifecycleEvent
+        {
+            private DeferredLifecycleEvent(
+                Event dapEvent,
+                bool isContinued,
+                long epoch)
+            {
+                DapEvent = dapEvent;
+                IsContinued = isContinued;
+                Epoch = epoch;
+            }
+
+            public Event DapEvent { get; }
+            public bool IsContinued { get; }
+            public long Epoch { get; }
+
+            public static DeferredLifecycleEvent Continued(
+                Event dapEvent,
+                long epoch) =>
+                new DeferredLifecycleEvent(
+                    dapEvent,
+                    isContinued: true,
+                    epoch);
+
+            public static DeferredLifecycleEvent Stopped(
+                Event dapEvent,
+                long epoch) =>
+                new DeferredLifecycleEvent(
+                    dapEvent,
+                    isContinued: false,
+                    epoch);
         }
 
         private bool TryResolveControlTarget(

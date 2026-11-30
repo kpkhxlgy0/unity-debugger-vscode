@@ -291,7 +291,8 @@ namespace UnityDebugger.Adapter.Backend
             BackendExceptionInfo? exceptionInfo = null,
             long? exceptionObjectId = null,
             int? exceptionRequestId = null,
-            int? exceptionEventCount = null)
+            int? exceptionEventCount = null,
+            long epoch = 0)
             : this(
                 reason,
                 threadId,
@@ -302,7 +303,8 @@ namespace UnityDebugger.Adapter.Backend
                 exceptionInfo,
                 exceptionObjectId,
                 exceptionRequestId,
-                exceptionEventCount)
+                exceptionEventCount,
+                epoch)
         {
         }
 
@@ -314,7 +316,8 @@ namespace UnityDebugger.Adapter.Backend
             BackendExceptionInfo? exceptionInfo = null,
             long? exceptionObjectId = null,
             int? exceptionRequestId = null,
-            int? exceptionEventCount = null)
+            int? exceptionEventCount = null,
+            long epoch = 0)
         {
             Reason = reason;
             ThreadId = threadId;
@@ -325,6 +328,7 @@ namespace UnityDebugger.Adapter.Backend
             ExceptionObjectId = exceptionObjectId;
             ExceptionRequestId = exceptionRequestId;
             ExceptionEventCount = exceptionEventCount;
+            Epoch = epoch;
         }
 
         public BackendStopReason Reason { get; }
@@ -335,6 +339,24 @@ namespace UnityDebugger.Adapter.Backend
         public long? ExceptionObjectId { get; }
         public int? ExceptionRequestId { get; }
         public int? ExceptionEventCount { get; }
+        public long Epoch { get; }
+    }
+
+    internal sealed class BackendContinuedEventArgs : EventArgs
+    {
+        public BackendContinuedEventArgs(
+            long threadId,
+            bool allThreadsContinued = true,
+            long epoch = 0)
+        {
+            ThreadId = threadId;
+            AllThreadsContinued = allThreadsContinued;
+            Epoch = epoch;
+        }
+
+        public long ThreadId { get; }
+        public bool AllThreadsContinued { get; }
+        public long Epoch { get; }
     }
 
     internal sealed class BackendThreadEventArgs : EventArgs

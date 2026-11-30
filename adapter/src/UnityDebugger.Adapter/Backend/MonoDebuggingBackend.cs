@@ -25,6 +25,7 @@ namespace UnityDebugger.Adapter.Backend
         }
 
         public event EventHandler<BackendStoppedEventArgs>? Stopped;
+        public event EventHandler<BackendContinuedEventArgs>? Continued;
         public event EventHandler<BackendThreadEventArgs>? ThreadChanged;
         public event EventHandler<BackendModuleChangedEventArgs>?
             ModuleChanged;
@@ -36,6 +37,8 @@ namespace UnityDebugger.Adapter.Backend
         public bool IsAttached { get; private set; }
         public bool IsFaulted =>
             Volatile.Read(ref faulted) != 0 || (facade?.IsFaulted ?? false);
+        public long CurrentExecutionEpoch =>
+            facade?.CurrentExecutionEpoch ?? 0;
 
         public void Attach(AttachTarget target)
         {
@@ -230,7 +233,7 @@ namespace UnityDebugger.Adapter.Backend
 
         public void Continue(long threadId)
         {
-            ExecuteAttached("continue", active => active.Continue());
+            ExecuteAttached("continue", active => active.Continue(threadId));
         }
 
         public void Pause(long threadId)
@@ -247,12 +250,12 @@ namespace UnityDebugger.Adapter.Backend
 
         public void StepOver(long threadId)
         {
-            ExecuteAttached("next", active => active.StepOver());
+            ExecuteAttached("next", active => active.StepOver(threadId));
         }
 
         public void StepOut(long threadId)
         {
-            ExecuteAttached("stepOut", active => active.StepOut());
+            ExecuteAttached("stepOut", active => active.StepOut(threadId));
         }
 
         public void Goto(long threadId, long targetId)
@@ -279,6 +282,7 @@ namespace UnityDebugger.Adapter.Backend
         {
             value.TargetExited += OnTargetExited;
             value.TargetStopped += OnTargetStopped;
+            value.TargetContinued += OnTargetContinued;
             value.ThreadChanged += OnThreadChanged;
             value.ModuleChanged += OnModuleChanged;
             value.BreakpointChanged += OnBreakpointChanged;
@@ -289,6 +293,7 @@ namespace UnityDebugger.Adapter.Backend
         {
             value.TargetExited -= OnTargetExited;
             value.TargetStopped -= OnTargetStopped;
+            value.TargetContinued -= OnTargetContinued;
             value.ThreadChanged -= OnThreadChanged;
             value.ModuleChanged -= OnModuleChanged;
             value.BreakpointChanged -= OnBreakpointChanged;
@@ -328,6 +333,15 @@ namespace UnityDebugger.Adapter.Backend
             if (IsFaulted)
                 return;
             Stopped?.Invoke(this, arguments);
+        }
+
+        private void OnTargetContinued(
+            object? sender,
+            BackendContinuedEventArgs arguments)
+        {
+            if (IsFaulted)
+                return;
+            Continued?.Invoke(this, arguments);
         }
 
         private void OnThreadChanged(

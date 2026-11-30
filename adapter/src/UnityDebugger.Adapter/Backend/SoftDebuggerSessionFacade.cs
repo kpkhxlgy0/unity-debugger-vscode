@@ -56,13 +56,15 @@ namespace UnityDebugger.Adapter.Backend
             };
             session.TargetStarted += (_, __) =>
             {
-                MarkExecutionTransition(
+                var epoch = MarkExecutionTransition(
                     resetStepIntoTarget: true,
                     clearFrames: true);
+                session.BindActiveEnqueueEpoch(epoch);
                 if (IsFaulted)
                     return;
                 TargetStarted?.Invoke(this, EventArgs.Empty);
             };
+            session.Resumed += context => HandleSessionResumed(context);
             session.TargetExited += (_, __) =>
             {
                 MarkExecutionTransition(
@@ -154,6 +156,7 @@ namespace UnityDebugger.Adapter.Backend
         public event EventHandler? TargetStarted;
         public event EventHandler? TargetExited;
         public event EventHandler<BackendStoppedEventArgs>? TargetStopped;
+        public event EventHandler<BackendContinuedEventArgs>? TargetContinued;
         public event EventHandler<BackendThreadEventArgs>? ThreadChanged;
         public event EventHandler<BackendModuleChangedEventArgs>?
             ModuleChanged;
@@ -169,6 +172,7 @@ namespace UnityDebugger.Adapter.Backend
         public bool HasExited => session.HasExited;
         public bool IsFaulted =>
             Volatile.Read(ref faulted) != 0 || session.IsFaulted;
+        public long CurrentExecutionEpoch => Volatile.Read(ref stopEpoch);
 
         public async Task ConnectAsync(
             IPAddress address,
@@ -258,7 +262,13 @@ namespace UnityDebugger.Adapter.Backend
                 if (session.IsConnected)
                 {
                     if (!session.IsRunning && !session.HasExited)
-                        session.Continue();
+                    {
+                        session.ContinueWithContext(
+                            new ResumeContext(
+                                ResumeOrigin.InternalDetach,
+                                0,
+                                0));
+                    }
                     session.Detach();
                 }
             }
@@ -268,12 +278,15 @@ namespace UnityDebugger.Adapter.Backend
             }
         }
 
-        public void Continue()
+        public void Continue(long threadId = 0)
         {
             ThrowIfDisposedOrFaulted("continue");
             expectedStopReason = null;
-            MarkExecutionTransition(resetStepIntoTarget: true);
-            session.Continue();
+            session.ContinueWithContext(
+                new ResumeContext(
+                    ResumeOrigin.UserControl,
+                    threadId,
+                    0));
         }
 
         public void Pause()
@@ -305,14 +318,21 @@ namespace UnityDebugger.Adapter.Backend
                 // session.IsRunning false until the next stop event. Mark it
                 // in-flight before resuming so a fast stop clears the flag
                 // rather than being overwritten after return.
+                long epoch;
                 lock (frameStateLock)
                 {
                     Interlocked.Exchange(ref stepIntoTargetInFlight, 1);
-                    Interlocked.Increment(ref stopEpoch);
+                    epoch = Interlocked.Increment(ref stopEpoch);
                 }
                 try
                 {
-                    session.StepIntoTarget(threadId, target);
+                    session.StepIntoTargetWithContext(
+                        threadId,
+                        target,
+                        new ResumeContext(
+                            ResumeOrigin.UserControl,
+                            threadId,
+                            epoch));
                 }
                 catch
                 {
@@ -324,24 +344,33 @@ namespace UnityDebugger.Adapter.Backend
                 }
                 return;
             }
-            MarkExecutionTransition(resetStepIntoTarget: true);
-            session.StepLine();
+            session.StepLineWithContext(
+                new ResumeContext(
+                    ResumeOrigin.UserControl,
+                    threadId,
+                    0));
         }
 
-        public void StepOver()
+        public void StepOver(long threadId = 0)
         {
             ThrowIfDisposedOrFaulted("next");
             expectedStopReason = BackendStopReason.Step;
-            MarkExecutionTransition(resetStepIntoTarget: true);
-            session.NextLine();
+            session.NextLineWithContext(
+                new ResumeContext(
+                    ResumeOrigin.UserControl,
+                    threadId,
+                    0));
         }
 
-        public void StepOut()
+        public void StepOut(long threadId = 0)
         {
             ThrowIfDisposedOrFaulted("stepOut");
             expectedStopReason = BackendStopReason.Step;
-            MarkExecutionTransition(resetStepIntoTarget: true);
-            session.Finish();
+            session.FinishWithContext(
+                new ResumeContext(
+                    ResumeOrigin.UserControl,
+                    threadId,
+                    0));
         }
 
         public void ConfigureExceptions(ExceptionBreakMode mode)
@@ -993,8 +1022,14 @@ namespace UnityDebugger.Adapter.Backend
                         "The requested goto target is unavailable.");
                 }
             }
-            session.Goto(threadId, target);
-            MarkExecutionTransition(
+            session.GotoWithContext(
+                threadId,
+                target,
+                new ResumeContext(
+                    ResumeOrigin.InternalGoto,
+                    threadId,
+                    0));
+            var gotoEpoch = MarkExecutionTransition(
                 resetStepIntoTarget: true,
                 clearFrames: true);
             TargetStopped?.Invoke(
@@ -1002,7 +1037,8 @@ namespace UnityDebugger.Adapter.Backend
                 new BackendStoppedEventArgs(
                     BackendStopReason.Goto,
                     threadId,
-                    null));
+                    null,
+                    epoch: gotoEpoch));
         }
 
         public void Dispose()
@@ -1105,7 +1141,7 @@ namespace UnityDebugger.Adapter.Backend
             BackendStopReason reason)
         {
             expectedStopReason = null;
-            MarkExecutionTransition(
+            var stoppedEpoch = MarkExecutionTransition(
                 resetStepIntoTarget: true,
                 clearFrames: true);
             long? breakpointId = null;
@@ -1137,7 +1173,41 @@ namespace UnityDebugger.Adapter.Backend
                     exception,
                     arguments.ExceptionObjectId,
                     arguments.ExceptionRequestId,
-                    arguments.ExceptionEventCount));
+                    arguments.ExceptionEventCount,
+                    epoch: stoppedEpoch));
+        }
+
+        internal void HandleSessionResumed(
+            ResumeContext context,
+            Action? beforeEmit = null)
+        {
+            if (
+                IsFaulted ||
+                disposed ||
+                context.Origin != ResumeOrigin.UserControl)
+            {
+                return;
+            }
+            var contextEpoch = context.Epoch;
+            if (
+                contextEpoch <= 0 ||
+                Volatile.Read(ref stopEpoch) != contextEpoch)
+            {
+                return;
+            }
+            if (!context.TryMarkEmitted())
+                return;
+
+            // Emit outside frameStateLock (A lock invariant). The epoch is
+            // carried into UnityDebugSession where executionOrderLock performs
+            // the atomic stopped/continued ordering check against TOCTOU races.
+            beforeEmit?.Invoke();
+            TargetContinued?.Invoke(
+                this,
+                new BackendContinuedEventArgs(
+                    context.ThreadId,
+                    allThreadsContinued: true,
+                    epoch: contextEpoch));
         }
 
         private void HandleExceptionEvent(TargetEventArgs arguments)
@@ -1149,8 +1219,14 @@ namespace UnityDebugger.Adapter.Backend
                 HandleStopped(arguments, BackendStopReason.Exception);
                 return;
             }
-            if (!session.HasExited)
-                session.Continue();
+            if (!session.HasExited && !IsFaulted)
+            {
+                session.ContinueWithContext(
+                    new ResumeContext(
+                        ResumeOrigin.AutoException,
+                        arguments.Thread?.Id ?? 0,
+                        0));
+            }
         }
 
         private BackendExceptionInfo CreateExceptionInfo(
@@ -1576,7 +1652,7 @@ namespace UnityDebugger.Adapter.Backend
                 : exception.InnerException ?? exception;
         }
 
-        private void MarkExecutionTransition(
+        private long MarkExecutionTransition(
             bool resetStepIntoTarget,
             bool clearFrames = false)
         {
@@ -1586,9 +1662,10 @@ namespace UnityDebugger.Adapter.Backend
             {
                 if (resetStepIntoTarget)
                     Interlocked.Exchange(ref stepIntoTargetInFlight, 0);
-                Interlocked.Increment(ref stopEpoch);
+                var nextEpoch = Interlocked.Increment(ref stopEpoch);
                 if (clearFrames)
                     ClearFramesLocked();
+                return nextEpoch;
             }
         }
 
