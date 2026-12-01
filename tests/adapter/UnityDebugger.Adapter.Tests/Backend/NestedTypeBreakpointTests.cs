@@ -5,7 +5,9 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.Serialization;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -532,6 +534,287 @@ namespace UnityDebugger.Adapter.Tests.Backend
 
                 Assert.Contains(probe.CapturedOutput, line => line.Contains("DEEP_LOG_MARKER"));
             }
+        }
+
+        [Fact]
+        public void Exited_session_guards_breakpoint_resolution_and_cleans_up_reconciliation()
+        {
+            using (var session = new ExitableSoftDebuggerSession())
+            {
+                session.MarkExitedForTest();
+                Assert.True(session.HasExited);
+
+                var sessionType = typeof(Mono.Debugging.Soft.SoftDebuggerSession);
+                var handleTypeLoad = sessionType.GetMethod(
+                    "HandleTypeLoadEvents",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var resolveBreakpoints = sessionType.GetMethod(
+                    "ResolveBreakpoints",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var processType = sessionType.GetMethod(
+                    "ProcessType",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var expandWithNestedTypes = sessionType.GetMethod(
+                    "ExpandWithNestedTypes",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var addFileToSourceMapping = sessionType.GetMethod(
+                    "AddFileToSourceMapping",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var insertBreakpoint = sessionType.GetMethod(
+                    "InsertBreakpoint",
+                    BindingFlags.Instance | BindingFlags.NonPublic,
+                    null,
+                    new[]
+                    {
+                        typeof(Mono.Debugging.Client.Breakpoint),
+                        sessionType.Assembly.GetType("Mono.Debugging.Soft.BreakInfo", throwOnError: true)!,
+                        typeof(Mono.Debugger.Soft.MethodMirror),
+                        typeof(int),
+                    },
+                    null)!;
+                var insertCatchpoint = sessionType.GetMethod(
+                    "InsertCatchpoint",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!;
+                var reconcile = sessionType.GetMethod(
+                    "ReconcileRequestLifecycle",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+                // All TypeLoad / resolution / insertion paths must exit promptly without touching VM when HasExited is true.
+                handleTypeLoad.Invoke(session, new object?[] { Array.Empty<Mono.Debugger.Soft.TypeLoadEvent>() });
+                resolveBreakpoints.Invoke(session, new object?[] { null });
+                processType.Invoke(session, new object?[] { null });
+                var expanded = (List<Mono.Debugger.Soft.TypeMirror>)expandWithNestedTypes.Invoke(
+                    session,
+                    new object?[] { Array.Empty<Mono.Debugger.Soft.TypeMirror>() })!;
+                Assert.Empty(expanded);
+                addFileToSourceMapping.Invoke(session, new object?[] { "Missing.cs" });
+
+                var breakInfoType = sessionType.Assembly.GetType("Mono.Debugging.Soft.BreakInfo", throwOnError: true)!;
+                var breakInfo = Activator.CreateInstance(breakInfoType, nonPublic: true)!;
+                Assert.False((bool)insertBreakpoint.Invoke(session, new object?[] { null, breakInfo, null, 0 })!);
+                Assert.False((bool)insertCatchpoint.Invoke(session, new object?[] { null, breakInfo, null })!);
+
+                // Register a request + location key on BreakInfo and session.breakpoints,
+                // then verify ReconcileRequestLifecycle cancels and cleans up all maps when HasExited is true.
+                var dummyRequest = CreateDisconnectedBreakpointRequest(initialEnabled: true, failureException: null);
+                var locationKey = RegisterRequestForReconcileTest(session, breakInfo, dummyRequest, desiredEnabled: true);
+
+                var result = (bool)reconcile.Invoke(
+                    session,
+                    new object?[] { breakInfo, dummyRequest, null, locationKey, null })!;
+
+                Assert.False(result);
+                AssertRequestCleanedUp(session, breakInfo, dummyRequest);
+            }
+        }
+
+        [Theory]
+        [InlineData(true, false, "VMDisconnected")]
+        [InlineData(false, true, "VMDisconnected")]
+        [InlineData(false, true, "ErrUnloaded")]
+        [InlineData(true, false, "ObjectCollected")]
+        public async Task ReconcileRequestLifecycle_stops_and_cleans_up_when_enable_or_disable_fails_while_not_exited(
+            bool initialEnabled,
+            bool desiredEnabled,
+            string failureKind)
+        {
+            Exception? failureException;
+            switch (failureKind)
+            {
+                case "VMDisconnected":
+                    failureException = null; // Connection.disconnected_check throws VMDisconnectedException when disconnected == true.
+                    break;
+                case "ErrUnloaded":
+                    failureException = (Exception)Activator.CreateInstance(
+                        typeof(Mono.Debugger.Soft.CommandException),
+                        BindingFlags.Instance | BindingFlags.NonPublic,
+                        null,
+                        new object?[] { Mono.Debugger.Soft.ErrorCode.ERR_UNLOADED, "Assembly unloaded" },
+                        null)!;
+                    break;
+                case "ObjectCollected":
+                    failureException = new Mono.Debugger.Soft.ObjectCollectedException();
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(failureKind));
+            }
+
+            using (var session = new ExitableSoftDebuggerSession())
+            {
+                Assert.False(session.HasExited);
+
+                var sessionType = typeof(Mono.Debugging.Soft.SoftDebuggerSession);
+                var breakInfoType = sessionType.Assembly.GetType("Mono.Debugging.Soft.BreakInfo", throwOnError: true)!;
+                var reconcile = sessionType.GetMethod(
+                    "ReconcileRequestLifecycle",
+                    BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+                var breakInfo = Activator.CreateInstance(breakInfoType, nonPublic: true)!;
+                var request = CreateDisconnectedBreakpointRequest(initialEnabled, failureException);
+                var locationKey = RegisterRequestForReconcileTest(session, breakInfo, request, desiredEnabled);
+
+                // Run under a bounded timeout so an infinite reconciliation loop fails deterministically.
+                var reconcileTask = Task.Run(() => (bool)reconcile.Invoke(
+                    session,
+                    new object?[] { breakInfo, request, null, locationKey, null })!);
+
+                var completed = await Task.WhenAny(reconcileTask, Task.Delay(TimeSpan.FromSeconds(5)));
+                Assert.Same(reconcileTask, completed);
+
+                var result = await reconcileTask;
+                Assert.False(result);
+                AssertRequestCleanedUp(session, breakInfo, request);
+            }
+        }
+
+        private static Mono.Debugger.Soft.BreakpointEventRequest CreateDisconnectedBreakpointRequest(
+            bool initialEnabled,
+            Exception? failureException)
+        {
+            var connection = new DisconnectedTestConnection(failureException);
+            if (failureException == null)
+            {
+                typeof(Mono.Debugger.Soft.Connection)
+                    .GetField("disconnected", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(connection, true);
+            }
+
+            var vm = (Mono.Debugger.Soft.VirtualMachine)FormatterServices.GetUninitializedObject(
+                typeof(Mono.Debugger.Soft.VirtualMachine));
+            typeof(Mono.Debugger.Soft.VirtualMachine)
+                .GetField("conn", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(vm, connection);
+
+            var method = (Mono.Debugger.Soft.MethodMirror)FormatterServices.GetUninitializedObject(
+                typeof(Mono.Debugger.Soft.MethodMirror));
+            typeof(Mono.Debugger.Soft.Mirror)
+                .GetField("id", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(method, 1L);
+
+            var request = (Mono.Debugger.Soft.BreakpointEventRequest)FormatterServices.GetUninitializedObject(
+                typeof(Mono.Debugger.Soft.BreakpointEventRequest));
+            typeof(Mono.Debugger.Soft.EventRequest)
+                .GetField("vm", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(request, vm);
+            typeof(Mono.Debugger.Soft.EventRequest)
+                .GetField("etype", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(request, Mono.Debugger.Soft.EventType.Breakpoint);
+            typeof(Mono.Debugger.Soft.EventRequest)
+                .GetField("enabled", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(request, initialEnabled);
+            typeof(Mono.Debugger.Soft.EventRequest)
+                .GetField("id", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(request, 1);
+            typeof(Mono.Debugger.Soft.BreakpointEventRequest)
+                .GetField("method", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(request, method);
+            typeof(Mono.Debugger.Soft.BreakpointEventRequest)
+                .GetField("location", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(request, 0L);
+
+            return request;
+        }
+
+        private static object RegisterRequestForReconcileTest(
+            Mono.Debugging.Soft.SoftDebuggerSession session,
+            object breakInfo,
+            Mono.Debugger.Soft.EventRequest request,
+            bool desiredEnabled)
+        {
+            var sessionType = typeof(Mono.Debugging.Soft.SoftDebuggerSession);
+            var breakInfoType = breakInfo.GetType();
+            var boundLocationKeyType = sessionType.Assembly.GetType(
+                "Mono.Debugging.Soft.BoundLocationKey",
+                throwOnError: true)!;
+            var locationKey = Activator.CreateInstance(
+                boundLocationKeyType,
+                new object?[] { null, 0 })!;
+
+            breakInfoType.GetField("DesiredEnabled", BindingFlags.Instance | BindingFlags.Public)!
+                .SetValue(breakInfo, desiredEnabled);
+
+            var requests = (IDictionary<Mono.Debugger.Soft.EventRequest, Mono.Debugger.Soft.AssemblyMirror?>)
+                breakInfoType.GetField("Requests", BindingFlags.Instance | BindingFlags.Public)!
+                    .GetValue(breakInfo)!;
+            requests[request] = null;
+
+            var requestLocationKeys = breakInfoType
+                .GetField("RequestLocationKeys", BindingFlags.Instance | BindingFlags.Public)!
+                .GetValue(breakInfo)!;
+            requestLocationKeys.GetType().GetMethod("Add")!
+                .Invoke(requestLocationKeys, new[] { request, locationKey });
+
+            var boundLocations = breakInfoType
+                .GetField("BoundLocations", BindingFlags.Instance | BindingFlags.Public)!
+                .GetValue(breakInfo)!;
+            boundLocations.GetType().GetMethod("Add")!
+                .Invoke(boundLocations, new[] { locationKey });
+
+            var sessionBreakpoints = sessionType
+                .GetField("breakpoints", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(session)!;
+            sessionBreakpoints.GetType().GetMethod("Add")!
+                .Invoke(sessionBreakpoints, new[] { request, breakInfo });
+
+            return locationKey;
+        }
+
+        private static void AssertRequestCleanedUp(
+            Mono.Debugging.Soft.SoftDebuggerSession session,
+            object breakInfo,
+            Mono.Debugger.Soft.EventRequest request)
+        {
+            var sessionType = typeof(Mono.Debugging.Soft.SoftDebuggerSession);
+            var breakInfoType = breakInfo.GetType();
+
+            var requests = breakInfoType
+                .GetField("Requests", BindingFlags.Instance | BindingFlags.Public)!
+                .GetValue(breakInfo)!;
+            var requestLocationKeys = breakInfoType
+                .GetField("RequestLocationKeys", BindingFlags.Instance | BindingFlags.Public)!
+                .GetValue(breakInfo)!;
+            var boundLocations = breakInfoType
+                .GetField("BoundLocations", BindingFlags.Instance | BindingFlags.Public)!
+                .GetValue(breakInfo)!;
+            var sessionBreakpoints = (System.Collections.IDictionary)sessionType
+                .GetField("breakpoints", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(session)!;
+
+            Assert.Equal(0, (int)requests.GetType().GetProperty("Count")!.GetValue(requests)!);
+            Assert.Equal(0, (int)requestLocationKeys.GetType().GetProperty("Count")!.GetValue(requestLocationKeys)!);
+            Assert.Equal(0, (int)boundLocations.GetType().GetProperty("Count")!.GetValue(boundLocations)!);
+            Assert.False(sessionBreakpoints.Contains(request));
+        }
+
+        private sealed class ExitableSoftDebuggerSession : Mono.Debugging.Soft.SoftDebuggerSession
+        {
+            public void MarkExitedForTest()
+            {
+                HasExited = true;
+            }
+        }
+
+        private sealed class DisconnectedTestConnection : Mono.Debugger.Soft.Connection
+        {
+            private readonly Exception? sendFailure;
+
+            public DisconnectedTestConnection(Exception? sendFailure)
+            {
+                this.sendFailure = sendFailure;
+            }
+
+            protected override int TransportReceive(byte[] buf, int buf_offset, int len) => 0;
+
+            protected override int TransportSend(byte[] buf, int buf_offset, int len)
+            {
+                if (sendFailure != null)
+                    throw sendFailure;
+                return 0;
+            }
+
+            protected override void TransportSetTimeouts(int send_timeout, int receive_timeout) { }
+            protected override void TransportClose() { }
+            protected override void TransportShutdown() { }
         }
     }
 

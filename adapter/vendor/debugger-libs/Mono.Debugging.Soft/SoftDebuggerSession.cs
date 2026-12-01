@@ -1773,17 +1773,21 @@ namespace Mono.Debugging.Soft
 			}
 		}
 
-		static void SafeSetRequestEnabled (EventRequest request, bool enable)
+		static bool SafeSetRequestEnabled (EventRequest request, bool enable)
 		{
 			if (request == null)
-				return;
+				return false;
 			try {
 				request.Enabled = enable;
+				return true;
 			} catch (VMDisconnectedException) {
+				return false;
 			} catch (ObjectCollectedException) {
+				return false;
 			} catch (CommandException ex) {
 				if (ex.ErrorCode != ErrorCode.ERR_UNLOADED)
 					throw;
+				return false;
 			}
 		}
 
@@ -1807,6 +1811,9 @@ namespace Mono.Debugging.Soft
 
 		bool InsertBreakpoint (Breakpoint bp, BreakInfo bi, MethodMirror method, int ilOffset)
 		{
+			if (HasExited)
+				return false;
+
 			var locationKey = new BoundLocationKey (method, ilOffset);
 			lock (bi.SyncRoot) {
 				if (bi.Removed || !bi.BoundLocations.Add (locationKey))
@@ -1883,6 +1890,9 @@ namespace Mono.Debugging.Soft
 
 		bool InsertCatchpoint (Catchpoint cp, BreakInfo bi, TypeMirror excType)
 		{
+			if (HasExited)
+				return false;
+
 			AssemblyMirror assembly = excType.Assembly;
 			if (IsAssemblyUnloaded (assembly))
 				return false;
@@ -1961,10 +1971,10 @@ namespace Mono.Debugging.Soft
 			while (true) {
 				bool cancel = false;
 				bool desiredEnabled;
-				bool unloaded = IsAssemblyUnloaded (assembly);
+				bool exitedOrUnloaded = HasExited || IsAssemblyUnloaded (assembly);
 
 				lock (bi.SyncRoot) {
-					if (bi.Removed || unloaded) {
+					if (bi.Removed || exitedOrUnloaded) {
 						cancel = true;
 						bi.Requests.Remove (request);
 						if (locationKey.HasValue) {
@@ -1983,16 +1993,32 @@ namespace Mono.Debugging.Soft
 					lock (breakpointsLock) {
 						breakpoints.Remove (request);
 					}
-					SafeSetRequestEnabled (request, false);
-					if (!HasExited)
+					if (!HasExited) {
+						SafeSetRequestEnabled (request, false);
 						RemoveQueuedBreakEvents (new[] { request });
+					}
 					return false;
 				}
 
 				if (request.Enabled == desiredEnabled)
 					return true;
 
-				SafeSetRequestEnabled (request, desiredEnabled);
+				if (!SafeSetRequestEnabled (request, desiredEnabled)) {
+					lock (bi.SyncRoot) {
+						bi.Requests.Remove (request);
+						if (locationKey.HasValue) {
+							bi.RequestLocationKeys.Remove (request);
+							bi.BoundLocations.Remove (locationKey.Value);
+						}
+						if (catchpointType != null)
+							bi.BoundCatchpointTypes.Remove (catchpointType);
+					}
+					lock (breakpointsLock) {
+						breakpoints.Remove (request);
+					}
+					return false;
+				}
+
 				if (!desiredEnabled && !HasExited)
 					RemoveQueuedBreakEvents (new[] { request });
 			}
@@ -2286,6 +2312,9 @@ namespace Mono.Debugging.Soft
 		List<TypeMirror> ExpandWithNestedTypes (IEnumerable<TypeMirror> seedTypes)
 		{
 			var expanded = new List<TypeMirror> ();
+			if (HasExited)
+				return expanded;
+
 			var visited = new HashSet<TypeMirror> ();
 			var queue = new Queue<TypeMirror> ();
 
@@ -2294,7 +2323,7 @@ namespace Mono.Debugging.Soft
 					queue.Enqueue (seed);
 			}
 
-			while (queue.Count > 0) {
+			while (queue.Count > 0 && !HasExited) {
 				var current = queue.Dequeue ();
 				expanded.Add (current);
 
@@ -2385,6 +2414,9 @@ namespace Mono.Debugging.Soft
 
 		private void AddFileToSourceMapping (string filename)
 		{
+			if (HasExited || vm == null)
+				return;
+
 			//
 			// Fetch types matching the source file from the debuggee, and add them
 			// to the source file->type mapping tables.
@@ -3194,6 +3226,9 @@ namespace Mono.Debugging.Soft
 
 		void HandleTypeLoadEvents (TypeLoadEvent[] events)
 		{
+			if (HasExited)
+				return;
+
 			var type = events [0].Type;
 			if (events.Length > 1 && events.Any (a => a.Type != type))
 				throw new InvalidOperationException ("Simultaneous TypeLoadEvents for multiple types");
@@ -3712,6 +3747,9 @@ namespace Mono.Debugging.Soft
 
 		void ProcessType (TypeMirror t)
 		{
+			if (HasExited)
+				return;
+
 			string typeName = t.FullName;
 
 			lock (typeCacheLock) {
@@ -3872,9 +3910,16 @@ namespace Mono.Debugging.Soft
 
 		void ResolveBreakpoints (TypeMirror type)
 		{
+			if (HasExited)
+				return;
+
 			var expandedTypes = ExpandWithNestedTypes (new[] { type });
+			if (HasExited)
+				return;
 			foreach (var expandedType in expandedTypes)
 				ProcessType (expandedType);
+			if (HasExited)
+				return;
 
 			// Snapshot all pending break events once under lock
 			BreakInfo[] tempPendingBes;

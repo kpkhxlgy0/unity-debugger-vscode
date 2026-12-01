@@ -46,7 +46,7 @@
     },
     {
       "path": "extension/adapter/win32-x64/Mono.Debugging.Soft.dll",
-      "sha256": "a952392866ab36a66f42d0bbd9e1ef9179e8eca3283381b5ad67900ddc85d461",
+      "sha256": "a99fce4807c1e1a6fa77e14e3c943846282aab964b6b46ea7f3d91f040aa5e82",
       "origin": "source-built:debugger-libs",
       "license": "MIT"
     },

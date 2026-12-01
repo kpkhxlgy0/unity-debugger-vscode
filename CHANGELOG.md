@@ -20,9 +20,11 @@
   `NotBound` or leaving unresolved ones uninitialized.
 - Harden breakpoint registration, enable/disable, removal, and assembly unload
   concurrency by moving all Mono VM RPCs out of internal locks, using
-  `CreateBreakpointRequest()` with post-enable lifecycle reconciliation,
-  cleaning `TypeLoad` filters on removal, and purging nested/source/binding
-  caches on unload.
+  `CreateBreakpointRequest()` with post-enable lifecycle reconciliation
+  (exiting cleanly and purging request mappings when the session exits or an
+  enable/disable request fails), guarding `TypeLoad` and resolution paths
+  against `HasExited`, cleaning `TypeLoad` filters on removal, and purging
+  nested/source/binding caches on unload.
 - Replace blanket `"Symbols are not loaded."` breakpoint messages with
   status-specific messages distinguishing disconnected sessions, pending
   binding, unfound functions, invalid function names, and non-executable lines
