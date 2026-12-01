@@ -12,6 +12,7 @@ namespace UnityDebugger.Adapter.Backend
         event EventHandler? TargetStarted;
         event EventHandler? TargetExited;
         event EventHandler<BackendStoppedEventArgs>? TargetStopped;
+        event EventHandler<BackendContinuedEventArgs>? TargetContinued;
         event EventHandler<BackendThreadEventArgs>? ThreadChanged;
         event EventHandler<BackendModuleChangedEventArgs>? ModuleChanged;
         event EventHandler<BackendBreakpointChangedEventArgs>?
@@ -22,6 +23,8 @@ namespace UnityDebugger.Adapter.Backend
 
         bool IsRunning { get; }
         bool HasExited { get; }
+        bool IsFaulted { get; }
+        long CurrentExecutionEpoch { get; }
         Task ConnectAsync(
             IPAddress address,
             int port,
@@ -29,11 +32,11 @@ namespace UnityDebugger.Adapter.Backend
             int connectionAttemptIntervalMilliseconds,
             CancellationToken cancellationToken);
         void Detach();
-        void Continue();
+        void Continue(long threadId = 0);
         void Pause();
         void StepIn(long threadId, long? targetId);
-        void StepOver();
-        void StepOut();
+        void StepOver(long threadId = 0);
+        void StepOut(long threadId = 0);
         void ConfigureExceptions(ExceptionBreakMode mode);
         IReadOnlyList<BackendThread> GetThreads();
         IReadOnlyList<BackendStackFrame> GetStackTrace(

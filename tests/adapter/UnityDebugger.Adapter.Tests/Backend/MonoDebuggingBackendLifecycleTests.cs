@@ -1,6 +1,7 @@
 using System;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading;
 using UnityDebugger.Adapter.Backend;
 using Xunit;
 
@@ -219,6 +220,83 @@ namespace UnityDebugger.Adapter.Tests.Backend
                     $"Failed to attach debugger to {host}:{port}",
                     error.Message);
                 Assert.False(backend.IsAttached);
+            }
+        }
+
+        [Fact]
+        public void StackTraceWhileRunningReturnsEmptyWithoutCallingFacade()
+        {
+            var facade = new FakeSoftDebuggerSessionFacade
+            {
+                IsRunning = true,
+            };
+            facade.Frames.Add(
+                new BackendStackFrame(1, 42, "Player.Update()", "Player.cs", 12, 1));
+            using (var backend = new MonoDebuggingBackend(() => facade))
+            {
+                backend.Attach(Target());
+
+                var frames = backend.GetStackTrace(
+                    42,
+                    0,
+                    20,
+                    10000,
+                    CancellationToken.None);
+
+                Assert.Empty(frames);
+                Assert.Equal(0, facade.GetStackTraceCount);
+            }
+        }
+
+        [Fact]
+        public void StackTraceAfterTargetExitedReturnsEmptyWithoutCallingFacade()
+        {
+            var facade = new FakeSoftDebuggerSessionFacade
+            {
+                IsRunning = false,
+                HasExited = true,
+            };
+            facade.Frames.Add(
+                new BackendStackFrame(1, 42, "Player.Update()", "Player.cs", 12, 1));
+            using (var backend = new MonoDebuggingBackend(() => facade))
+            {
+                backend.Attach(Target());
+
+                var frames = backend.GetStackTrace(
+                    42,
+                    0,
+                    20,
+                    10000,
+                    CancellationToken.None);
+
+                Assert.Empty(frames);
+                Assert.Equal(0, facade.GetStackTraceCount);
+            }
+        }
+
+        [Fact]
+        public void StackTraceWhileStoppedDelegatesToFacade()
+        {
+            var facade = new FakeSoftDebuggerSessionFacade
+            {
+                IsRunning = false,
+                HasExited = false,
+            };
+            facade.Frames.Add(
+                new BackendStackFrame(1, 42, "Player.Update()", "Player.cs", 12, 1));
+            using (var backend = new MonoDebuggingBackend(() => facade))
+            {
+                backend.Attach(Target());
+
+                var frames = backend.GetStackTrace(
+                    42,
+                    0,
+                    20,
+                    10000,
+                    CancellationToken.None);
+
+                Assert.Single(frames);
+                Assert.Equal(1, facade.GetStackTraceCount);
             }
         }
 

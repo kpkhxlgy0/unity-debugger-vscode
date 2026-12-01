@@ -64,25 +64,58 @@ namespace UnityDebugger.Adapter.Backend
             EvaluationOptions options,
             CancellationToken cancellationToken)
         {
+            var children = CollectChildren(
+                variablesReference,
+                options,
+                cancellationToken);
+            if (children.Length == 0)
+                return Array.Empty<BackendVariable>();
+            var result = new List<BackendVariable>(children.Length);
+            foreach (var child in children)
+                result.Add(Map(child));
+            return result;
+        }
+
+        internal ObjectValue[] CollectChildren(
+            long variablesReference,
+            EvaluationOptions options,
+            CancellationToken cancellationToken)
+        {
             if (options == null)
                 throw new ArgumentNullException(nameof(options));
             if (!TryGetValue(variablesReference, out var parent))
-                return Array.Empty<BackendVariable>();
+                return Array.Empty<ObjectValue>();
             cancellationToken.ThrowIfCancellationRequested();
             var children = parent.GetRangeOfChildren(
                 0,
                 MaximumChildren + 1,
                 options);
-            var result = new List<BackendVariable>(children.Length);
             foreach (var child in children)
-            {
                 WaitForValue(child, options, cancellationToken);
-                result.Add(Map(child));
-            }
-            return result;
+            return children;
         }
 
         public BackendSetVariableResult SetVariable(
+            long variablesReference,
+            string name,
+            string expression,
+            EvaluationOptions options,
+            CancellationToken cancellationToken)
+        {
+            var child = PerformSetVariable(
+                variablesReference,
+                name,
+                expression,
+                options,
+                cancellationToken);
+            var mapped = Map(child);
+            return new BackendSetVariableResult(
+                mapped.DisplayValue,
+                mapped.TypeName,
+                mapped.VariablesReference);
+        }
+
+        internal ObjectValue PerformSetVariable(
             long variablesReference,
             string name,
             string expression,
@@ -117,11 +150,11 @@ namespace UnityDebugger.Adapter.Backend
                 WaitForValue(child, options, cancellationToken);
                 child.SetValue(expression, options);
                 WaitForValue(child, options, cancellationToken);
-                var mapped = Map(child);
-                return new BackendSetVariableResult(
-                    mapped.DisplayValue,
-                    mapped.TypeName,
-                    mapped.VariablesReference);
+                return child;
+            }
+            catch (BackendFaultedException)
+            {
+                throw;
             }
             catch (BackendEvaluationException)
             {

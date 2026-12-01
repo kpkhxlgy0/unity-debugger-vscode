@@ -18,6 +18,7 @@ namespace UnityDebugger.Adapter.Tests.Backend
         public event EventHandler? TargetStarted;
         public event EventHandler? TargetExited;
         public event EventHandler<BackendStoppedEventArgs>? TargetStopped;
+        public event EventHandler<BackendContinuedEventArgs>? TargetContinued;
         public event EventHandler<BackendThreadEventArgs>? ThreadChanged;
         public event EventHandler<BackendModuleChangedEventArgs>?
             ModuleChanged;
@@ -29,6 +30,8 @@ namespace UnityDebugger.Adapter.Tests.Backend
 
         public bool IsRunning { get; set; } = true;
         public bool HasExited { get; set; }
+        public bool IsFaulted { get; set; }
+        public long CurrentExecutionEpoch { get; set; }
         public IPAddress? ConnectAddress { get; private set; }
         public int ConnectPort { get; private set; }
         public int MaxConnectionAttempts { get; private set; }
@@ -50,6 +53,7 @@ namespace UnityDebugger.Adapter.Tests.Backend
         public long? LastStepInTargetId { get; private set; }
         public long? LastGotoThreadId { get; private set; }
         public long? LastGotoTargetId { get; private set; }
+        public int GetStackTraceCount { get; private set; }
         public int GetScopesCount { get; private set; }
         public int GetVariablesCount { get; private set; }
         public int EvaluateCount { get; private set; }
@@ -73,6 +77,12 @@ namespace UnityDebugger.Adapter.Tests.Backend
             new List<BackendGotoTarget>();
         public BackendEvaluationResult? EvaluationResult { get; set; }
         public BackendSetVariableResult? SetVariableResult { get; set; }
+        public Func<IReadOnlyList<BackendThread>>? OnGetThreads { get; set; }
+        public Func<IReadOnlyList<BackendStackFrame>>? OnGetStackTrace { get; set; }
+        public Action<long>? OnContinue { get; set; }
+        public Action<long, long?>? OnStepIn { get; set; }
+        public Action<long>? OnStepOver { get; set; }
+        public Action<long>? OnStepOut { get; set; }
 
         public Task ConnectAsync(
             IPAddress address,
@@ -98,9 +108,10 @@ namespace UnityDebugger.Adapter.Tests.Backend
             DetachCount++;
         }
 
-        public void Continue()
+        public void Continue(long threadId = 0)
         {
             ContinueCount++;
+            OnContinue?.Invoke(threadId);
         }
 
         public void Pause()
@@ -113,16 +124,19 @@ namespace UnityDebugger.Adapter.Tests.Backend
             StepInCount++;
             LastStepInThreadId = threadId;
             LastStepInTargetId = targetId;
+            OnStepIn?.Invoke(threadId, targetId);
         }
 
-        public void StepOver()
+        public void StepOver(long threadId = 0)
         {
             StepOverCount++;
+            OnStepOver?.Invoke(threadId);
         }
 
-        public void StepOut()
+        public void StepOut(long threadId = 0)
         {
             StepOutCount++;
+            OnStepOut?.Invoke(threadId);
         }
 
         public void ConfigureExceptions(ExceptionBreakMode mode)
@@ -130,14 +144,19 @@ namespace UnityDebugger.Adapter.Tests.Backend
             ExceptionMode = mode;
         }
 
-        public IReadOnlyList<BackendThread> GetThreads() => Threads;
+        public IReadOnlyList<BackendThread> GetThreads() =>
+            OnGetThreads != null ? OnGetThreads() : Threads;
 
         public IReadOnlyList<BackendStackFrame> GetStackTrace(
             long threadId,
             int startFrame,
             int levels,
             int timeoutMilliseconds,
-            CancellationToken cancellationToken) => Frames;
+            CancellationToken cancellationToken)
+        {
+            GetStackTraceCount++;
+            return OnGetStackTrace != null ? OnGetStackTrace() : Frames;
+        }
 
         public IReadOnlyList<BackendScope> GetScopes(
             long frameId,
@@ -230,6 +249,9 @@ namespace UnityDebugger.Adapter.Tests.Backend
 
         public void RaiseTargetStopped(BackendStoppedEventArgs arguments) =>
             TargetStopped?.Invoke(this, arguments);
+
+        public void RaiseTargetContinued(BackendContinuedEventArgs arguments) =>
+            TargetContinued?.Invoke(this, arguments);
 
         public void RaiseThreadChanged(BackendThreadEventArgs arguments) =>
             ThreadChanged?.Invoke(this, arguments);

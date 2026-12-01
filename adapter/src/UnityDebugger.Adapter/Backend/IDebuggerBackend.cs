@@ -7,6 +7,7 @@ namespace UnityDebugger.Adapter.Backend
     internal interface IDebuggerBackend : IDisposable
     {
         event EventHandler<BackendStoppedEventArgs>? Stopped;
+        event EventHandler<BackendContinuedEventArgs>? Continued;
         event EventHandler<BackendThreadEventArgs>? ThreadChanged;
         event EventHandler<BackendModuleChangedEventArgs>? ModuleChanged;
         event EventHandler<BackendBreakpointChangedEventArgs>?
@@ -15,6 +16,8 @@ namespace UnityDebugger.Adapter.Backend
         event EventHandler? Terminated;
 
         bool IsAttached { get; }
+        bool IsFaulted { get; }
+        long CurrentExecutionEpoch { get; }
         void Attach(AttachTarget target);
         void Disconnect();
         IReadOnlyList<BackendThread> GetThreads();

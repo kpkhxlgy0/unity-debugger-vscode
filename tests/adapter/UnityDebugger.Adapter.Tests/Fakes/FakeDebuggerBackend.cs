@@ -10,7 +10,7 @@ namespace UnityDebugger.Adapter.Tests.Fakes
         private long nextBackendBreakpointId = 1;
 
         public event EventHandler<BackendStoppedEventArgs>? Stopped;
-        public event EventHandler? Continued;
+        public event EventHandler<BackendContinuedEventArgs>? Continued;
         public event EventHandler<BackendThreadEventArgs>? ThreadChanged;
         public event EventHandler<BackendModuleChangedEventArgs>?
             ModuleChanged;
@@ -50,6 +50,8 @@ namespace UnityDebugger.Adapter.Tests.Fakes
             new List<ExceptionBreakMode>();
 
         public bool IsAttached { get; private set; }
+        public bool IsFaulted { get; set; }
+        public long CurrentExecutionEpoch { get; set; }
         public bool BindAsPending { get; set; }
         public bool RejectBreakpoint { get; set; }
         public bool RaiseBoundBreakpointBeforeBindReturns { get; set; }
@@ -259,7 +261,7 @@ namespace UnityDebugger.Adapter.Tests.Fakes
             if (ControlException != null)
                 throw ControlException;
             if (RaiseContinuedSynchronously)
-                RaiseContinued();
+                RaiseContinued(threadId);
         }
 
         public void Pause(long threadId)
@@ -288,7 +290,7 @@ namespace UnityDebugger.Adapter.Tests.Fakes
             if (ControlException != null)
                 throw ControlException;
             if (RaiseContinuedSynchronously)
-                RaiseContinued();
+                RaiseContinued(threadId);
             if (StepStoppedEvent != null)
                 RaiseStopped(StepStoppedEvent);
         }
@@ -338,7 +340,7 @@ namespace UnityDebugger.Adapter.Tests.Fakes
             if (ControlException != null)
                 throw ControlException;
             if (RaiseContinuedSynchronously)
-                RaiseContinued();
+                RaiseContinued(threadId);
             if (StepStoppedEvent != null)
                 RaiseStopped(StepStoppedEvent);
         }
@@ -350,7 +352,7 @@ namespace UnityDebugger.Adapter.Tests.Fakes
             if (ControlException != null)
                 throw ControlException;
             if (RaiseContinuedSynchronously)
-                RaiseContinued();
+                RaiseContinued(threadId);
             if (StepStoppedEvent != null)
                 RaiseStopped(StepStoppedEvent);
         }
@@ -420,8 +422,18 @@ namespace UnityDebugger.Adapter.Tests.Fakes
         public void RaiseTerminated() =>
             Terminated?.Invoke(this, EventArgs.Empty);
 
-        public void RaiseContinued() =>
-            Continued?.Invoke(this, EventArgs.Empty);
+        public void RaiseContinued(
+            long? threadId = null,
+            bool allThreadsContinued = true,
+            long epoch = 0) =>
+            Continued?.Invoke(
+                this,
+                new BackendContinuedEventArgs(
+                    threadId ??
+                        LastControlThreadId ??
+                        (Threads.Count > 0 ? Threads[0].Id : 0),
+                    allThreadsContinued,
+                    epoch));
 
         public void RaiseThreadChanged(BackendThreadEventArgs arguments) =>
             ThreadChanged?.Invoke(this, arguments);

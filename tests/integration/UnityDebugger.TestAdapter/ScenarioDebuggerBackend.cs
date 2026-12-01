@@ -23,7 +23,7 @@ namespace UnityDebugger.TestAdapter
 
 #pragma warning disable CS0067
         public event EventHandler<BackendStoppedEventArgs>? Stopped;
-        public event EventHandler? Continued;
+        public event EventHandler<BackendContinuedEventArgs>? Continued;
         public event EventHandler<BackendThreadEventArgs>? ThreadChanged;
         public event EventHandler<BackendModuleChangedEventArgs>?
             ModuleChanged;
@@ -39,6 +39,8 @@ namespace UnityDebugger.TestAdapter
         }
 
         public bool IsAttached { get; private set; }
+        public bool IsFaulted => false;
+        public long CurrentExecutionEpoch => 0;
         public int DisposeCount { get; private set; }
 
         public void Attach(AttachTarget attachTarget)
@@ -250,7 +252,9 @@ namespace UnityDebugger.TestAdapter
         public void Continue(long threadId)
         {
             Interlocked.Exchange(ref resumed, 1);
-            Continued?.Invoke(this, EventArgs.Empty);
+            Continued?.Invoke(
+                this,
+                new BackendContinuedEventArgs(threadId, true));
             ScheduleStop(BackendStopReason.Pause, 30);
         }
 
@@ -261,9 +265,9 @@ namespace UnityDebugger.TestAdapter
             ScheduleStop(BackendStopReason.Pause, 10);
         }
 
-        public void StepIn(long threadId, long? targetId) => Step();
-        public void StepOver(long threadId) => Step();
-        public void StepOut(long threadId) => Step();
+        public void StepIn(long threadId, long? targetId) => Step(threadId);
+        public void StepOver(long threadId) => Step(threadId);
+        public void StepOut(long threadId) => Step(threadId);
 
         public void Goto(long threadId, long targetId)
         {
@@ -287,9 +291,11 @@ namespace UnityDebugger.TestAdapter
             lifetime.Dispose();
         }
 
-        private void Step()
+        private void Step(long threadId)
         {
-            Continued?.Invoke(this, EventArgs.Empty);
+            Continued?.Invoke(
+                this,
+                new BackendContinuedEventArgs(threadId, true));
             ScheduleStop(BackendStopReason.Step, 30);
         }
 

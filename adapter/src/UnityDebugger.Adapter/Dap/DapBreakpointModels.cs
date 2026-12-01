@@ -112,4 +112,18 @@ namespace UnityDebugger.Adapter.Dap
         [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
         public long[]? hitBreakpointIds { get; }
     }
+
+    internal sealed class DapContinuedEventBody
+    {
+        public DapContinuedEventBody(
+            int threadId,
+            bool allThreadsContinued = true)
+        {
+            this.threadId = threadId;
+            this.allThreadsContinued = allThreadsContinued;
+        }
+
+        public int threadId { get; }
+        public bool allThreadsContinued { get; }
+    }
 }

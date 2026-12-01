@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Mono.Debugger.Soft;
@@ -24,6 +25,7 @@ namespace UnityDebugger.Adapter.Backend
             new Dictionary<BreakEvent, long>();
         private readonly object evaluationResolverLock = new object();
         private readonly object controlTargetLock = new object();
+        private readonly object frameStateLock = new object();
         private readonly Dictionary<long, SoftStepInTarget> stepInTargets =
             new Dictionary<long, SoftStepInTarget>();
         private readonly Dictionary<long, SoftGotoTarget> gotoTargets =
@@ -34,63 +36,127 @@ namespace UnityDebugger.Adapter.Backend
         private long nextControlTargetId = 1;
         private ExceptionBreakMode exceptionMode;
         private BackendStopReason? expectedStopReason;
-        private bool detachCompleted;
-        private bool disposed;
-        private const int ReferenceUnityInvokeTimeoutMilliseconds = 2000;
+        private int stepIntoTargetInFlight;
+        private long stopEpoch;
+        private int faulted;
+        private int faultedOutcome =
+            (int)ForceDisconnectOutcome.AlreadyDisconnected;
+        private int inFlightUnityInvokes;
+        private int detachCompleted;
+        private int disposed;
 
         public SoftDebuggerSessionFacade()
         {
             session = new UnitySoftDebuggerSession();
             session.TargetReady += (_, __) =>
+            {
+                if (IsFaulted)
+                    return;
                 TargetReady?.Invoke(this, EventArgs.Empty);
+            };
             session.TargetStarted += (_, __) =>
             {
-                ClearFrames();
+                var epoch = MarkExecutionTransition(
+                    resetStepIntoTarget: true,
+                    clearFrames: true);
+                session.BindActiveEnqueueEpoch(epoch);
+                if (IsFaulted)
+                    return;
                 TargetStarted?.Invoke(this, EventArgs.Empty);
             };
+            session.Resumed += context => HandleSessionResumed(context);
             session.TargetExited += (_, __) =>
             {
-                ClearFrames();
+                MarkExecutionTransition(
+                    resetStepIntoTarget: true,
+                    clearFrames: true);
+                if (IsFaulted)
+                    return;
                 TargetExited?.Invoke(this, EventArgs.Empty);
             };
             session.TargetStopped += (_, arguments) =>
+            {
+                if (IsFaulted)
+                    return;
                 HandleStopped(
                     arguments,
                     expectedStopReason ?? BackendStopReason.Pause);
+            };
             session.TargetInterrupted += (_, arguments) =>
+            {
+                if (IsFaulted)
+                    return;
                 HandleStopped(arguments, BackendStopReason.Pause);
+            };
             session.TargetHitBreakpoint += (_, arguments) =>
+            {
+                if (IsFaulted)
+                    return;
                 HandleStopped(arguments, BackendStopReason.Breakpoint);
+            };
             session.TargetExceptionThrown += (_, arguments) =>
+            {
+                if (IsFaulted)
+                    return;
                 HandleExceptionEvent(arguments);
+            };
             session.TargetUnhandledException += (_, arguments) =>
+            {
+                if (IsFaulted)
+                    return;
                 HandleExceptionEvent(arguments);
+            };
             session.TargetThreadStarted += (_, arguments) =>
+            {
+                if (IsFaulted)
+                    return;
                 RaiseThread(arguments, true);
+            };
             session.TargetThreadStopped += (_, arguments) =>
+            {
+                if (IsFaulted)
+                    return;
                 RaiseThread(arguments, false);
+            };
             session.AssemblyLoaded += (_, arguments) =>
+            {
+                if (IsFaulted)
+                    return;
                 RaiseAssembly(arguments);
+            };
             session.AssemblyUnloaded += (_, __) =>
+            {
+                if (IsFaulted)
+                    return;
                 AssemblyUnloaded?.Invoke(this, EventArgs.Empty);
+            };
             session.Breakpoints.BreakEventStatusChanged +=
                 OnBreakEventStatusChanged;
             session.OutputWriter = (isError, value) =>
+            {
+                if (IsFaulted)
+                    return;
                 Output?.Invoke(
                     this,
                     new BackendOutputEventArgs(
                         isError ? "stderr" : "stdout",
                         value));
+            };
             session.LogWriter = (_, value) =>
+            {
+                if (IsFaulted)
+                    return;
                 Output?.Invoke(
                     this,
                     new BackendOutputEventArgs("console", value));
+            };
         }
 
         public event EventHandler? TargetReady;
         public event EventHandler? TargetStarted;
         public event EventHandler? TargetExited;
         public event EventHandler<BackendStoppedEventArgs>? TargetStopped;
+        public event EventHandler<BackendContinuedEventArgs>? TargetContinued;
         public event EventHandler<BackendThreadEventArgs>? ThreadChanged;
         public event EventHandler<BackendModuleChangedEventArgs>?
             ModuleChanged;
@@ -100,8 +166,15 @@ namespace UnityDebugger.Adapter.Backend
         public event EventHandler? AssemblyUnloaded;
         public event EventHandler? AssemblyLoaded;
 
-        public bool IsRunning => session.IsRunning;
+        public bool IsRunning =>
+            session.IsRunning ||
+            Volatile.Read(ref stepIntoTargetInFlight) != 0;
         public bool HasExited => session.HasExited;
+        public bool IsFaulted =>
+            Volatile.Read(ref faulted) != 0 || session.IsFaulted;
+        public long CurrentExecutionEpoch => Volatile.Read(ref stopEpoch);
+        private bool IsDisposed => Volatile.Read(ref disposed) != 0;
+        private bool IsDetached => Volatile.Read(ref detachCompleted) != 0;
 
         public async Task ConnectAsync(
             IPAddress address,
@@ -111,6 +184,12 @@ namespace UnityDebugger.Adapter.Backend
             CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
+            if (IsFaulted)
+            {
+                throw new InvalidOperationException(
+                    "Cannot reuse a faulted debugger session facade.");
+            }
+            MarkExecutionTransition(resetStepIntoTarget: true);
             var completion = new TaskCompletionSource<bool>(
                 TaskCreationOptions.RunContinuationsAsynchronously);
             EventHandler<TargetEventArgs>? readyHandler = null;
@@ -159,15 +238,40 @@ namespace UnityDebugger.Adapter.Backend
 
         public void Detach()
         {
-            if (detachCompleted)
+            if (Interlocked.Exchange(ref detachCompleted, 1) != 0)
                 return;
-            detachCompleted = true;
+            session.Breakpoints.BreakEventStatusChanged -=
+                OnBreakEventStatusChanged;
+            MarkExecutionTransition(
+                resetStepIntoTarget: true,
+                clearFrames: true);
+            if (IsFaulted)
+            {
+                // Never call session.Continue() or session.Detach() on a
+                // faulted session because both acquire DebuggerSession.slock.
+                var outcome =
+                    (ForceDisconnectOutcome)Volatile.Read(ref faultedOutcome);
+                var cleanupTimeout =
+                    outcome == ForceDisconnectOutcome.Succeeded ||
+                    outcome == ForceDisconnectOutcome.AlreadyDisconnected
+                        ? InspectionTimeoutBudget
+                            .MaxFaultedCleanupTimeoutMilliseconds
+                        : 0;
+                session.TryDisposeBounded(cleanupTimeout);
+                return;
+            }
             try
             {
                 if (session.IsConnected)
                 {
                     if (!session.IsRunning && !session.HasExited)
-                        session.Continue();
+                    {
+                        session.ContinueWithContext(
+                            new ResumeContext(
+                                ResumeOrigin.InternalDetach,
+                                0,
+                                0));
+                    }
                     session.Detach();
                 }
             }
@@ -177,23 +281,27 @@ namespace UnityDebugger.Adapter.Backend
             }
         }
 
-        public void Continue()
+        public void Continue(long threadId = 0)
         {
-            ThrowIfDisposed();
+            ThrowIfDisposedOrFaulted("continue");
             expectedStopReason = null;
-            session.Continue();
+            session.ContinueWithContext(
+                new ResumeContext(
+                    ResumeOrigin.UserControl,
+                    threadId,
+                    0));
         }
 
         public void Pause()
         {
-            ThrowIfDisposed();
+            ThrowIfDisposedOrFaulted("pause");
             expectedStopReason = BackendStopReason.Pause;
             session.Stop();
         }
 
         public void StepIn(long threadId, long? targetId)
         {
-            ThrowIfDisposed();
+            ThrowIfDisposedOrFaulted("stepIn");
             expectedStopReason = BackendStopReason.Step;
             if (targetId.HasValue)
             {
@@ -208,41 +316,86 @@ namespace UnityDebugger.Adapter.Backend
                             "The requested step target is unavailable.");
                     }
                 }
-                session.StepIntoTarget(threadId, target);
+                // SoftDebuggerSession.StepIntoTarget resumes the VM directly
+                // without calling DebuggerSession.OnRunning(), leaving
+                // session.IsRunning false until the next stop event. Mark it
+                // in-flight before resuming so a fast stop clears the flag
+                // rather than being overwritten after return.
+                long epoch;
+                lock (frameStateLock)
+                {
+                    Interlocked.Exchange(ref stepIntoTargetInFlight, 1);
+                    epoch = Interlocked.Increment(ref stopEpoch);
+                }
+                try
+                {
+                    session.StepIntoTargetWithContext(
+                        threadId,
+                        target,
+                        new ResumeContext(
+                            ResumeOrigin.UserControl,
+                            threadId,
+                            epoch));
+                }
+                catch
+                {
+                    lock (frameStateLock)
+                    {
+                        Interlocked.Exchange(ref stepIntoTargetInFlight, 0);
+                    }
+                    throw;
+                }
                 return;
             }
-            session.StepLine();
+            session.StepLineWithContext(
+                new ResumeContext(
+                    ResumeOrigin.UserControl,
+                    threadId,
+                    0));
         }
 
-        public void StepOver()
+        public void StepOver(long threadId = 0)
         {
-            ThrowIfDisposed();
+            ThrowIfDisposedOrFaulted("next");
             expectedStopReason = BackendStopReason.Step;
-            session.NextLine();
+            session.NextLineWithContext(
+                new ResumeContext(
+                    ResumeOrigin.UserControl,
+                    threadId,
+                    0));
         }
 
-        public void StepOut()
+        public void StepOut(long threadId = 0)
         {
-            ThrowIfDisposed();
+            ThrowIfDisposedOrFaulted("stepOut");
             expectedStopReason = BackendStopReason.Step;
-            session.Finish();
+            session.FinishWithContext(
+                new ResumeContext(
+                    ResumeOrigin.UserControl,
+                    threadId,
+                    0));
         }
 
         public void ConfigureExceptions(ExceptionBreakMode mode)
         {
-            ThrowIfDisposed();
+            ThrowIfDisposedOrFaulted("setExceptionBreakpoints");
             exceptionMode = mode;
         }
 
         public IReadOnlyList<BackendThread> GetThreads()
         {
-            ThrowIfDisposed();
-            return session.GetProcesses()
-                .SelectMany(process => process.GetThreads())
-                .Select(thread => new BackendThread(
-                    thread.Id,
-                    thread.Name ?? string.Empty))
-                .ToArray();
+            ThrowIfDisposedOrFaulted("threads");
+            var budget = InspectionTimeoutBudget.CreateForThreads();
+            return RunBoundedInspectionCore(
+                "threads",
+                budget,
+                CancellationToken.None,
+                () => session.GetProcesses()
+                    .SelectMany(process => process.GetThreads())
+                    .Select(thread => new BackendThread(
+                        thread.Id,
+                        thread.Name ?? string.Empty))
+                    .ToArray());
         }
 
         public IReadOnlyList<BackendStackFrame> GetStackTrace(
@@ -252,69 +405,187 @@ namespace UnityDebugger.Adapter.Backend
             int timeoutMilliseconds,
             CancellationToken cancellationToken)
         {
-            ThrowIfDisposed();
-            var thread = session.GetProcesses()
-                .SelectMany(process => process.GetThreads())
-                .FirstOrDefault(item => item.Id == threadId);
+            ThrowIfDisposedOrFaulted("stackTrace");
+            return GetStackTraceCore(
+                threadId,
+                startFrame,
+                levels,
+                timeoutMilliseconds,
+                cancellationToken,
+                CanInspectStackTrace,
+                () => session.GetProcesses()
+                    .SelectMany(process => process.GetThreads())
+                    .FirstOrDefault(item => item.Id == threadId),
+                thread => thread.Backtrace);
+        }
+
+        internal IReadOnlyList<BackendStackFrame> GetStackTraceCore<TThread>(
+            long threadId,
+            int startFrame,
+            int levels,
+            int timeoutMilliseconds,
+            CancellationToken cancellationToken,
+            Func<bool> canInspect,
+            Func<TThread?> resolveThread,
+            Func<TThread, Backtrace?> walkBacktrace,
+            Action? beforeCommit = null,
+            Func<int, ForceDisconnectOutcome>? forceDisconnectOverride = null,
+            Action<int>? disposeOverride = null)
+            where TThread : class
+        {
+            ThrowIfDisposedOrFaulted("stackTrace");
+            var epochBeforeQuery = Volatile.Read(ref stopEpoch);
+            if (!canInspect())
+                return Array.Empty<BackendStackFrame>();
+
+            var budget = InspectionTimeoutBudget.CreateForInspection(
+                timeoutMilliseconds);
+
+            try
+            {
+                // Pre-lookup (`GetProcesses`/`GetThreads`), `thread.Backtrace`,
+                // and frame materialization (`GetFrame`/`SourceLocation`) can
+                // each block inside Mono SDB. Run the entire walk under a
+                // single worker and timeout budget so an unrecoverable hang
+                // cannot stall the single-threaded DAP loop.
+                var collectTask = Task.Run(() => CollectStackFrames(
+                    startFrame,
+                    levels,
+                    epochBeforeQuery,
+                    canInspect,
+                    resolveThread,
+                    walkBacktrace));
+                var waitMilliseconds = budget.RemainingOperationMilliseconds;
+                if (
+                    waitMilliseconds <= 0 ||
+                    !collectTask.Wait(waitMilliseconds, cancellationToken))
+                {
+                    UnitySoftDebuggerSession.ObserveLateFault(collectTask);
+                    throw EnterFaulted(
+                        "stackTrace",
+                        budget,
+                        forceDisconnectOverride,
+                        disposeOverride);
+                }
+
+                var collected = collectTask.Result;
+                if (collected == null || collected.Count == 0)
+                    return Array.Empty<BackendStackFrame>();
+
+                if (!IsSameStopSnapshot(epochBeforeQuery, canInspect))
+                    return Array.Empty<BackendStackFrame>();
+
+                beforeCommit?.Invoke();
+
+                // Lock order: frameStateLock -> storeLock (MonoObjectValueStore).
+                // Never perform SDB/Mono queries or raise external events while
+                // holding frameStateLock.
+                lock (frameStateLock)
+                {
+                    if (
+                        IsFaulted ||
+                        !IsSameStopSnapshot(epochBeforeQuery, canInspect))
+                    {
+                        return Array.Empty<BackendStackFrame>();
+                    }
+
+                    var result = new List<BackendStackFrame>(collected.Count);
+                    foreach (var entry in collected)
+                    {
+                        result.Add(new BackendStackFrame(
+                            RegisterFrame(entry.Frame),
+                            threadId,
+                            entry.MethodName,
+                            entry.FileName,
+                            entry.Line,
+                            entry.Column));
+                    }
+                    return result;
+                }
+            }
+            catch (BackendFaultedException)
+            {
+                throw;
+            }
+            catch (AggregateException exception)
+            {
+                var flattened = exception.Flatten();
+                var inner = flattened.InnerExceptions.Count == 1
+                    ? flattened.InnerExceptions[0]
+                    : exception.InnerException ?? exception;
+                if (inner is BackendFaultedException)
+                    ExceptionDispatchInfo.Capture(inner).Throw();
+                if (inner is OperationCanceledException)
+                    ExceptionDispatchInfo.Capture(inner).Throw();
+                if (IsRunningTransitionException(
+                    inner,
+                    epochBeforeQuery,
+                    canInspect))
+                {
+                    return Array.Empty<BackendStackFrame>();
+                }
+                ExceptionDispatchInfo.Capture(inner).Throw();
+                throw;
+            }
+            catch (Exception exception)
+                when (IsRunningTransitionException(
+                    exception,
+                    epochBeforeQuery,
+                    canInspect))
+            {
+                return Array.Empty<BackendStackFrame>();
+            }
+        }
+
+        private List<CollectedStackFrame>? CollectStackFrames<TThread>(
+            int startFrame,
+            int levels,
+            long epochBeforeQuery,
+            Func<bool> canInspect,
+            Func<TThread?> resolveThread,
+            Func<TThread, Backtrace?> walkBacktrace)
+            where TThread : class
+        {
+            var thread = resolveThread();
+            if (IsFaulted || !IsSameStopSnapshot(epochBeforeQuery, canInspect))
+                return null;
             if (thread == null)
             {
                 throw new InvalidOperationException(
                     "The requested debugger thread is unavailable.");
             }
 
-            // `thread.Backtrace` is a Mono soft-debugger query with no bound of its own. On a
-            // real Unity 2022.3.23f1 Editor it has been observed never to return, which left
-            // the DAP `stackTrace` request unanswered forever and the Call Stack panel
-            // spinning with no diagnostic - the reference adapter walked the same Editor's
-            // threads and returned 13 frames in under a tenth of a second, so the query is
-            // answerable and the difference is that nothing here bounded it.
-            //
-            // Running it on a worker and waiting a bounded time turns an unbounded hang into
-            // an ordinary cancellation, which the handler already knows how to answer. The
-            // worker is deliberately NOT joined when the wait expires: the underlying query
-            // cannot be cancelled, so waiting for it would reintroduce exactly the hang this
-            // guards against. A timed-out walk therefore costs one parked thread rather than
-            // a frozen client, and that is the trade being made here on purpose.
-            //
-            // Measured after this change, on that same Editor: the walk returns in about a
-            // tenth of a second with 14 frames whose chain is the reference's own. So moving
-            // it off the request thread did not merely bound the wait, it let the query
-            // finish, and the bound is now a guard for the case where it does not rather than
-            // the thing that fixed it. The likely reason - recorded as a hypothesis and not
-            // as a finding - is that a walk issued on the DAP request thread deadlocked
-            // against the debugger's own dispatch. Do not "simplify" this back to a direct
-            // call on the strength of the paragraphs above: the walk is fast now because it
-            // is on a worker, not despite it.
-            var backtraceTask = Task.Run(() => thread.Backtrace);
-            if (!backtraceTask.Wait(timeoutMilliseconds, cancellationToken))
-            {
-                throw new OperationCanceledException(
-                    "The stack walk did not complete within the inspection timeout.");
-            }
+            var backtrace = walkBacktrace(thread);
+            if (IsFaulted || !IsSameStopSnapshot(epochBeforeQuery, canInspect))
+                return null;
 
-            var backtrace = backtraceTask.Result;
             if (backtrace == null || startFrame >= backtrace.FrameCount)
-                return Array.Empty<BackendStackFrame>();
+                return null;
             var first = Math.Max(0, startFrame);
             var count = Math.Min(
                 Math.Max(0, levels),
                 backtrace.FrameCount - first);
-            var result = new List<BackendStackFrame>(count);
+            var collected = new List<CollectedStackFrame>(count);
             for (var index = first; index < first + count; index++)
             {
+                if (
+                    IsFaulted ||
+                    !IsSameStopSnapshot(epochBeforeQuery, canInspect))
+                {
+                    return null;
+                }
                 var frame = backtrace.GetFrame(index);
                 if (frame == null)
                     continue;
                 var location = frame.SourceLocation;
-                result.Add(new BackendStackFrame(
-                    RegisterFrame(frame),
-                    threadId,
+                collected.Add(new CollectedStackFrame(
+                    frame,
                     location?.MethodName ?? "Managed frame",
                     location?.FileName ?? string.Empty,
                     Math.Max(0, location?.Line ?? 0),
                     Math.Max(1, location?.Column ?? 1)));
             }
-            return result;
+            return collected;
         }
 
         public IReadOnlyList<BackendScope> GetScopes(
@@ -322,50 +593,63 @@ namespace UnityDebugger.Adapter.Backend
             int timeoutMilliseconds,
             CancellationToken cancellationToken)
         {
-            ThrowIfDisposed();
+            ThrowIfDisposedOrFaulted("scopes");
             var frame = objectValues.GetFrame(frameId);
-            var options = CreateReferenceVariableOptions(
-                session.EvaluationOptions,
+            var budget = InspectionTimeoutBudget.CreateForEvaluation(
                 timeoutMilliseconds);
-            var thisReference = frame.GetThisReference(options);
-            var localVariables = frame.GetLocalVariables(options);
-            var parameters = frame.GetParameters(options);
-            var isUnityMainThread = false;
-            ObjectValue? activeScene = null;
-            ObjectValue? thisGameObject = null;
-            TryGetUnityFrameValues(
-                frame,
-                options,
+            return RunBoundedEvaluationCore(
+                "scopes",
+                budget,
                 cancellationToken,
-                out isUnityMainThread,
-                out activeScene,
-                out thisGameObject);
-            if (activeScene != null)
-                frame.ConnectObjectValue(activeScene);
-            if (thisGameObject != null)
-                frame.ConnectObjectValue(thisGameObject);
-            var values = ComposeFrameLocals(
-                isUnityMainThread,
-                activeScene,
-                thisReference,
-                thisGameObject,
-                localVariables,
-                parameters);
-            var locals = ObjectValue.CreateObject(
-                null,
-                new ObjectPath("Locals"),
-                string.Empty,
-                string.Empty,
-                ObjectValueFlags.Group | ObjectValueFlags.ReadOnly,
-                values.ToArray());
-            var mapped = objectValues.Map(locals);
-            return new[]
-            {
-                new BackendScope(
-                    "Locals",
-                    mapped.VariablesReference,
-                    false),
-            };
+                (activeBudget, token) =>
+                {
+                    var options = CreateReferenceVariableOptions(
+                        session.EvaluationOptions,
+                        activeBudget.OperationTimeoutMilliseconds);
+                    var thisReference = frame.GetThisReference(options);
+                    var localVariables = frame.GetLocalVariables(options);
+                    var parameters = frame.GetParameters(options);
+                    var isUnityMainThread = false;
+                    ObjectValue? activeScene = null;
+                    ObjectValue? thisGameObject = null;
+                    TryGetUnityFrameValues(
+                        frame,
+                        options,
+                        activeBudget,
+                        token,
+                        out isUnityMainThread,
+                        out activeScene,
+                        out thisGameObject);
+                    if (activeScene != null)
+                        frame.ConnectObjectValue(activeScene);
+                    if (thisGameObject != null)
+                        frame.ConnectObjectValue(thisGameObject);
+                    var values = ComposeFrameLocals(
+                        isUnityMainThread,
+                        activeScene,
+                        thisReference,
+                        thisGameObject,
+                        localVariables,
+                        parameters);
+                    return ObjectValue.CreateObject(
+                        null,
+                        new ObjectPath("Locals"),
+                        string.Empty,
+                        string.Empty,
+                        ObjectValueFlags.Group | ObjectValueFlags.ReadOnly,
+                        values.ToArray());
+                },
+                locals =>
+                {
+                    var mapped = objectValues.Map(locals);
+                    return (IReadOnlyList<BackendScope>)new[]
+                    {
+                        new BackendScope(
+                            "Locals",
+                            mapped.VariablesReference,
+                            false),
+                    };
+                });
         }
 
         internal static ObjectValue[] ComposeFrameLocals(
@@ -431,13 +715,28 @@ namespace UnityDebugger.Adapter.Backend
             int timeoutMilliseconds,
             CancellationToken cancellationToken)
         {
-            ThrowIfDisposed();
-            return objectValues.GetVariables(
-                variablesReference,
-                CreateReferenceVariableOptions(
-                    session.EvaluationOptions,
-                    timeoutMilliseconds),
-                cancellationToken);
+            ThrowIfDisposedOrFaulted("variables");
+            var budget = InspectionTimeoutBudget.CreateForEvaluation(
+                timeoutMilliseconds);
+            return RunBoundedEvaluationCore(
+                "variables",
+                budget,
+                cancellationToken,
+                (activeBudget, token) => objectValues.CollectChildren(
+                    variablesReference,
+                    CreateReferenceVariableOptions(
+                        session.EvaluationOptions,
+                        activeBudget.OperationTimeoutMilliseconds),
+                    token),
+                children =>
+                {
+                    if (children.Length == 0)
+                        return Array.Empty<BackendVariable>();
+                    var result = new List<BackendVariable>(children.Length);
+                    foreach (var child in children)
+                        result.Add(objectValues.Map(child));
+                    return (IReadOnlyList<BackendVariable>)result;
+                });
         }
 
         public BackendEvaluationResult? Evaluate(
@@ -446,45 +745,62 @@ namespace UnityDebugger.Adapter.Backend
             int timeoutMilliseconds,
             CancellationToken cancellationToken)
         {
-            ThrowIfDisposed();
+            ThrowIfDisposedOrFaulted("evaluate");
             var frame = objectValues.GetFrame(frameId);
-            var options = CreateRequestEvaluationOptions(
-                session.EvaluationOptions,
+            var budget = InspectionTimeoutBudget.CreateForEvaluation(
                 timeoutMilliseconds);
-            try
-            {
-                var resolvedExpression = ResolveExpression(
-                    frame,
-                    expression,
-                    options);
-                var value = frame.GetExpressionValue(
-                    resolvedExpression,
-                    options);
-                MonoObjectValueStore.WaitForValue(
-                    value,
-                    options,
-                    cancellationToken);
-                ThrowIfEvaluationFailed(value);
-                var mapped = objectValues.Map(value);
-                return new BackendEvaluationResult(
-                    mapped.DisplayValue,
-                    mapped.TypeName,
-                    mapped.VariablesReference);
-            }
-            catch (BackendEvaluationException)
-            {
-                throw;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception exception)
-            {
-                throw new BackendEvaluationException(
-                    NormalizeEvaluationError(exception.Message),
-                    exception);
-            }
+            return RunBoundedEvaluationCore(
+                "evaluate",
+                budget,
+                cancellationToken,
+                (activeBudget, token) =>
+                {
+                    var options = CreateRequestEvaluationOptions(
+                        session.EvaluationOptions,
+                        activeBudget.OperationTimeoutMilliseconds);
+                    try
+                    {
+                        var resolvedExpression = ResolveExpression(
+                            frame,
+                            expression,
+                            options);
+                        var value = frame.GetExpressionValue(
+                            resolvedExpression,
+                            options);
+                        MonoObjectValueStore.WaitForValue(
+                            value,
+                            options,
+                            token);
+                        ThrowIfEvaluationFailed(value);
+                        return value;
+                    }
+                    catch (BackendFaultedException)
+                    {
+                        throw;
+                    }
+                    catch (BackendEvaluationException)
+                    {
+                        throw;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception exception)
+                    {
+                        throw new BackendEvaluationException(
+                            NormalizeEvaluationError(exception.Message),
+                            exception);
+                    }
+                },
+                value =>
+                {
+                    var mapped = objectValues.Map(value);
+                    return new BackendEvaluationResult(
+                        mapped.DisplayValue,
+                        mapped.TypeName,
+                        mapped.VariablesReference);
+                });
         }
 
         internal static string? ResolveIdentifierInFrameNamespace(
@@ -531,15 +847,29 @@ namespace UnityDebugger.Adapter.Backend
             int timeoutMilliseconds,
             CancellationToken cancellationToken)
         {
-            ThrowIfDisposed();
-            return objectValues.SetVariable(
-                variablesReference,
-                name,
-                expression,
-                CreateReferenceVariableOptions(
-                    session.EvaluationOptions,
-                    timeoutMilliseconds),
-                cancellationToken);
+            ThrowIfDisposedOrFaulted("setVariable");
+            var budget = InspectionTimeoutBudget.CreateForEvaluation(
+                timeoutMilliseconds);
+            return RunBoundedEvaluationCore(
+                "setVariable",
+                budget,
+                cancellationToken,
+                (activeBudget, token) => objectValues.PerformSetVariable(
+                    variablesReference,
+                    name,
+                    expression,
+                    CreateReferenceVariableOptions(
+                        session.EvaluationOptions,
+                        activeBudget.OperationTimeoutMilliseconds),
+                    token),
+                child =>
+                {
+                    var mapped = objectValues.Map(child);
+                    return new BackendSetVariableResult(
+                        mapped.DisplayValue,
+                        mapped.TypeName,
+                        mapped.VariablesReference);
+                });
         }
 
         private static EvaluationOptions CreateRequestEvaluationOptions(
@@ -557,7 +887,7 @@ namespace UnityDebugger.Adapter.Backend
         public BackendBoundBreakpoint BindBreakpoint(
             LogicalBreakpoint breakpoint)
         {
-            ThrowIfDisposed();
+            ThrowIfDisposedOrFaulted("setBreakpoints");
             var value = session.Breakpoints.Add(
                 breakpoint.SourcePath,
                 breakpoint.Line,
@@ -581,7 +911,7 @@ namespace UnityDebugger.Adapter.Backend
         public BackendBoundBreakpoint BindFunctionBreakpoint(
             LogicalFunctionBreakpoint breakpoint)
         {
-            ThrowIfDisposed();
+            ThrowIfDisposedOrFaulted("setFunctionBreakpoints");
             var value = new FunctionBreakpoint(
                 breakpoint.FunctionName,
                 "C#");
@@ -615,17 +945,30 @@ namespace UnityDebugger.Adapter.Backend
                 breakpoints.Remove(backendBreakpointId);
                 breakpointIds.Remove(value);
             }
+            if (IsFaulted || IsDisposed)
+                return;
             session.Breakpoints.Remove(value);
         }
 
         public IReadOnlyList<BackendStepInTarget> GetStepInTargets(
             long frameId)
         {
-            ThrowIfDisposed();
+            ThrowIfDisposedOrFaulted("stepInTargets");
             var frame = objectValues.GetFrame(frameId);
-            return session.GetStepInTargets(frame)
-                .Select(RegisterStepInTarget)
-                .ToArray();
+            var epochBeforeQuery = Volatile.Read(ref stopEpoch);
+            var budget = InspectionTimeoutBudget.CreateForInspection(
+                InspectionTimeoutBudget.DefaultInspectionTimeoutMilliseconds);
+            var targets = RunBoundedInspectionCore(
+                "stepInTargets",
+                budget,
+                CancellationToken.None,
+                () => session.GetStepInTargets(frame).ToArray());
+            lock (frameStateLock)
+            {
+                if (IsFaulted || Volatile.Read(ref stopEpoch) != epochBeforeQuery)
+                    return Array.Empty<BackendStepInTarget>();
+                return targets.Select(RegisterStepInTarget).ToArray();
+            }
         }
 
         public IReadOnlyList<BackendGotoTarget> GetGotoTargets(
@@ -633,7 +976,7 @@ namespace UnityDebugger.Adapter.Backend
             int line,
             int column)
         {
-            ThrowIfDisposed();
+            ThrowIfDisposedOrFaulted("gotoTargets");
             if (
                 !session.CanSetNextStatement ||
                 string.IsNullOrEmpty(sourcePath) ||
@@ -641,24 +984,38 @@ namespace UnityDebugger.Adapter.Backend
             {
                 return Array.Empty<BackendGotoTarget>();
             }
-            return session.GetGotoTargets(
-                    sourcePath,
-                    line,
-                    Math.Max(1, column))
-                .Select(
-                    target => new BackendGotoTarget(
-                        RegisterGotoTarget(target),
-                        $"line {target.Line}",
-                        target.Line,
-                        Math.Max(1, target.Column),
-                        target.EndLine,
-                        Math.Max(1, target.EndColumn)))
-                .ToArray();
+            var epochBeforeQuery = Volatile.Read(ref stopEpoch);
+            var budget = InspectionTimeoutBudget.CreateForInspection(
+                InspectionTimeoutBudget.DefaultInspectionTimeoutMilliseconds);
+            var targets = RunBoundedInspectionCore(
+                "gotoTargets",
+                budget,
+                CancellationToken.None,
+                () => session.GetGotoTargets(
+                        sourcePath,
+                        line,
+                        Math.Max(1, column))
+                    .ToArray());
+            lock (frameStateLock)
+            {
+                if (IsFaulted || Volatile.Read(ref stopEpoch) != epochBeforeQuery)
+                    return Array.Empty<BackendGotoTarget>();
+                return targets
+                    .Select(
+                        target => new BackendGotoTarget(
+                            RegisterGotoTarget(target),
+                            $"line {target.Line}",
+                            target.Line,
+                            Math.Max(1, target.Column),
+                            target.EndLine,
+                            Math.Max(1, target.EndColumn)))
+                    .ToArray();
+            }
         }
 
         public void Goto(long threadId, long targetId)
         {
-            ThrowIfDisposed();
+            ThrowIfDisposedOrFaulted("goto");
             SoftGotoTarget target;
             lock (controlTargetLock)
             {
@@ -668,21 +1025,34 @@ namespace UnityDebugger.Adapter.Backend
                         "The requested goto target is unavailable.");
                 }
             }
-            session.Goto(threadId, target);
-            ClearFrames();
+            session.GotoWithContext(
+                threadId,
+                target,
+                new ResumeContext(
+                    ResumeOrigin.InternalGoto,
+                    threadId,
+                    0));
+            var gotoEpoch = MarkExecutionTransition(
+                resetStepIntoTarget: true,
+                clearFrames: true);
             TargetStopped?.Invoke(
                 this,
                 new BackendStoppedEventArgs(
                     BackendStopReason.Goto,
                     threadId,
-                    null));
+                    null,
+                    epoch: gotoEpoch));
         }
 
         public void Dispose()
         {
-            if (disposed)
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
                 return;
-            disposed = true;
+            session.Breakpoints.BreakEventStatusChanged -=
+                OnBreakEventStatusChanged;
+            MarkExecutionTransition(
+                resetStepIntoTarget: true,
+                clearFrames: true);
             Detach();
         }
 
@@ -750,6 +1120,8 @@ namespace UnityDebugger.Adapter.Backend
             object? sender,
             BreakEventArgs arguments)
         {
+            if (IsFaulted || IsDisposed || IsDetached)
+                return;
             var value = arguments.BreakEvent;
             long id;
             lock (breakpointLock)
@@ -773,7 +1145,9 @@ namespace UnityDebugger.Adapter.Backend
             BackendStopReason reason)
         {
             expectedStopReason = null;
-            ClearFrames();
+            var stoppedEpoch = MarkExecutionTransition(
+                resetStepIntoTarget: true,
+                clearFrames: true);
             long? breakpointId = null;
             if (arguments.BreakEvent != null)
             {
@@ -803,7 +1177,41 @@ namespace UnityDebugger.Adapter.Backend
                     exception,
                     arguments.ExceptionObjectId,
                     arguments.ExceptionRequestId,
-                    arguments.ExceptionEventCount));
+                    arguments.ExceptionEventCount,
+                    epoch: stoppedEpoch));
+        }
+
+        internal void HandleSessionResumed(
+            ResumeContext context,
+            Action? beforeEmit = null)
+        {
+            if (
+                IsFaulted ||
+                IsDisposed ||
+                context.Origin != ResumeOrigin.UserControl)
+            {
+                return;
+            }
+            var contextEpoch = context.Epoch;
+            if (
+                contextEpoch <= 0 ||
+                Volatile.Read(ref stopEpoch) != contextEpoch)
+            {
+                return;
+            }
+            if (!context.TryMarkEmitted())
+                return;
+
+            // Emit outside frameStateLock (A lock invariant). The epoch is
+            // carried into UnityDebugSession where executionOrderLock performs
+            // the atomic stopped/continued ordering check against TOCTOU races.
+            beforeEmit?.Invoke();
+            TargetContinued?.Invoke(
+                this,
+                new BackendContinuedEventArgs(
+                    context.ThreadId,
+                    allThreadsContinued: true,
+                    epoch: contextEpoch));
         }
 
         private void HandleExceptionEvent(TargetEventArgs arguments)
@@ -815,8 +1223,14 @@ namespace UnityDebugger.Adapter.Backend
                 HandleStopped(arguments, BackendStopReason.Exception);
                 return;
             }
-            if (!session.HasExited)
-                session.Continue();
+            if (!session.HasExited && !IsFaulted)
+            {
+                session.ContinueWithContext(
+                    new ResumeContext(
+                        ResumeOrigin.AutoException,
+                        arguments.Thread?.Id ?? 0,
+                        0));
+            }
         }
 
         private BackendExceptionInfo CreateExceptionInfo(
@@ -895,7 +1309,416 @@ namespace UnityDebugger.Adapter.Backend
             return nextControlTargetId++;
         }
 
-        private void ClearFrames()
+        private bool CanInspectStackTrace() =>
+            !IsDisposed &&
+            !IsDetached &&
+            !IsFaulted &&
+            session.IsConnected &&
+            !session.HasExited &&
+            !IsRunning;
+
+        internal T RunBoundedInspectionCore<T>(
+            string operation,
+            InspectionTimeoutBudget budget,
+            CancellationToken cancellationToken,
+            Func<T> work,
+            Func<int, ForceDisconnectOutcome>? forceDisconnectOverride = null,
+            Action<int>? disposeOverride = null)
+        {
+            ThrowIfDisposedOrFaulted(operation);
+            var workTask = Task.Run(work);
+            var waitMilliseconds = budget.RemainingOperationMilliseconds;
+            try
+            {
+                if (
+                    waitMilliseconds <= 0 ||
+                    !workTask.Wait(waitMilliseconds, cancellationToken))
+                {
+                    UnitySoftDebuggerSession.ObserveLateFault(workTask);
+                    throw EnterFaulted(
+                        operation,
+                        budget,
+                        forceDisconnectOverride,
+                        disposeOverride);
+                }
+                return workTask.Result;
+            }
+            catch (BackendFaultedException)
+            {
+                throw;
+            }
+            catch (AggregateException exception)
+            {
+                var inner = UnwrapSingleException(exception);
+                ExceptionDispatchInfo.Capture(inner).Throw();
+                throw;
+            }
+        }
+
+        internal TResult RunBoundedEvaluationCore<TWork, TResult>(
+            string operation,
+            InspectionTimeoutBudget budget,
+            CancellationToken cancellationToken,
+            Func<InspectionTimeoutBudget, CancellationToken, TWork> work,
+            Func<TWork, TResult> commitLocked,
+            Action? cancelEvaluations = null,
+            Func<bool>? hasRemainingEvaluations = null,
+            Func<int, ForceDisconnectOutcome>? forceDisconnectOverride = null,
+            Action<int>? disposeOverride = null,
+            Action? beforeCommit = null)
+        {
+            ThrowIfDisposedOrFaulted(operation);
+            var epochBeforeQuery = Volatile.Read(ref stopEpoch);
+            var cancelAction = cancelEvaluations ??
+                (() => session.CancelAsyncEvaluationsSynchronously());
+            var remainingCheck = hasRemainingEvaluations ??
+                (() => session.CanCancelAsyncEvaluations);
+
+            using (var linkedCts =
+                CancellationTokenSource.CreateLinkedTokenSource(
+                    cancellationToken))
+            {
+                var workTask = Task.Run(() => work(budget, linkedCts.Token));
+                var waitMilliseconds = budget.RemainingOperationMilliseconds;
+                Exception? timeoutException = null;
+                var timedOut = false;
+
+                try
+                {
+                    if (
+                        waitMilliseconds <= 0 ||
+                        !workTask.Wait(waitMilliseconds, cancellationToken))
+                    {
+                        timedOut = true;
+                    }
+                    else
+                    {
+                        var workResult = workTask.Result;
+                        beforeCommit?.Invoke();
+                        lock (frameStateLock)
+                        {
+                            if (IsFaulted)
+                            {
+                                throw CreateFaultedException(
+                                    operation,
+                                    triggeredIsolation: false);
+                            }
+                            if (Volatile.Read(ref stopEpoch) != epochBeforeQuery)
+                            {
+                                throw new OperationCanceledException(
+                                    $"The {operation} result became stale before commit.");
+                            }
+                            return commitLocked(workResult);
+                        }
+                    }
+                }
+                catch (BackendFaultedException)
+                {
+                    throw;
+                }
+                catch (OperationCanceledException exception)
+                {
+                    timedOut = true;
+                    timeoutException = exception;
+                }
+                catch (AggregateException exception)
+                {
+                    var inner = UnwrapSingleException(exception);
+                    if (inner is BackendFaultedException)
+                        ExceptionDispatchInfo.Capture(inner).Throw();
+                    if (IsEvaluationTimeoutException(inner))
+                    {
+                        timedOut = true;
+                        timeoutException = inner;
+                    }
+                    else
+                    {
+                        if (Volatile.Read(ref inFlightUnityInvokes) > 0)
+                        {
+                            throw EnterFaulted(
+                                operation,
+                                budget,
+                                forceDisconnectOverride,
+                                disposeOverride);
+                        }
+                        ExceptionDispatchInfo.Capture(inner).Throw();
+                        throw;
+                    }
+                }
+
+                if (!timedOut)
+                {
+                    throw EnterFaulted(
+                        operation,
+                        budget,
+                        forceDisconnectOverride,
+                        disposeOverride);
+                }
+
+                linkedCts.Cancel();
+                return RecoverOrFaultEvaluation<TResult>(
+                    operation,
+                    budget,
+                    workTask,
+                    timeoutException,
+                    cancelAction,
+                    remainingCheck,
+                    forceDisconnectOverride,
+                    disposeOverride);
+            }
+        }
+
+        private TResult RecoverOrFaultEvaluation<TResult>(
+            string operation,
+            InspectionTimeoutBudget budget,
+            Task workTask,
+            Exception? timeoutException,
+            Action cancelAction,
+            Func<bool> hasRemainingEvaluations,
+            Func<int, ForceDisconnectOutcome>? forceDisconnectOverride,
+            Action<int>? disposeOverride)
+        {
+            Task? cancelTask = null;
+            var cancelCompleted = false;
+            var cancelGraceMilliseconds =
+                budget.RemainingCancelGraceMilliseconds;
+            if (cancelGraceMilliseconds > 0)
+            {
+                cancelTask = Task.Run(cancelAction);
+                try
+                {
+                    cancelCompleted =
+                        cancelTask.Wait(cancelGraceMilliseconds) &&
+                        !cancelTask.IsFaulted &&
+                        !cancelTask.IsCanceled;
+                }
+                catch
+                {
+                    cancelCompleted = false;
+                }
+            }
+
+            var workerEnded = workTask.IsCompleted;
+            if (!workerEnded)
+            {
+                var remainingForWorker =
+                    budget.RemainingCancelGraceMilliseconds;
+                if (remainingForWorker > 0)
+                {
+                    try
+                    {
+                        workerEnded = workTask.Wait(remainingForWorker);
+                    }
+                    catch
+                    {
+                        workerEnded = workTask.IsCompleted;
+                    }
+                }
+            }
+
+            var noRemainingAsyncEvaluations = false;
+            if (cancelCompleted && workerEnded)
+            {
+                try
+                {
+                    noRemainingAsyncEvaluations = !hasRemainingEvaluations();
+                }
+                catch
+                {
+                    noRemainingAsyncEvaluations = false;
+                }
+            }
+
+            var noRemainingUnityInvokes =
+                Volatile.Read(ref inFlightUnityInvokes) == 0;
+
+            if (
+                cancelCompleted &&
+                workerEnded &&
+                noRemainingAsyncEvaluations &&
+                noRemainingUnityInvokes)
+            {
+                if (workTask.IsFaulted)
+                    UnitySoftDebuggerSession.ObserveLateFault(workTask);
+                if (timeoutException is BackendEvaluationException evalTimeout)
+                    ExceptionDispatchInfo.Capture(evalTimeout).Throw();
+                if (timeoutException is OperationCanceledException canceled)
+                    ExceptionDispatchInfo.Capture(canceled).Throw();
+                throw new OperationCanceledException(
+                    $"The {operation} operation timed out and recovered cleanly.");
+            }
+
+            UnitySoftDebuggerSession.ObserveLateFault(workTask);
+            if (cancelTask != null)
+                UnitySoftDebuggerSession.ObserveLateFault(cancelTask);
+            throw EnterFaulted(
+                operation,
+                budget,
+                forceDisconnectOverride,
+                disposeOverride);
+        }
+
+        internal BackendFaultedException EnterFaulted(
+            string operation,
+            InspectionTimeoutBudget budget,
+            Func<int, ForceDisconnectOutcome>? forceDisconnectOverride = null,
+            Action<int>? disposeOverride = null)
+        {
+            var triggered = Interlocked.CompareExchange(ref faulted, 1, 0) == 0;
+            if (!triggered)
+            {
+                return CreateFaultedException(
+                    operation,
+                    triggeredIsolation: false);
+            }
+
+            MarkExecutionTransition(
+                resetStepIntoTarget: true,
+                clearFrames: true);
+            session.MarkFaulted();
+
+            var forceTimeout = budget.RemainingForceDisconnectMilliseconds;
+            ForceDisconnectOutcome outcome;
+            try
+            {
+                outcome = forceDisconnectOverride != null
+                    ? forceDisconnectOverride(forceTimeout)
+                    : session.MarkFaultedAndForceDisconnect(forceTimeout);
+            }
+            catch
+            {
+                outcome = ForceDisconnectOutcome.Failed;
+            }
+
+            Volatile.Write(ref faultedOutcome, (int)outcome);
+
+            var cleanupTimeout =
+                outcome == ForceDisconnectOutcome.Succeeded ||
+                outcome == ForceDisconnectOutcome.AlreadyDisconnected
+                    ? budget.RemainingFaultedCleanupMilliseconds
+                    : 0;
+            if (disposeOverride != null)
+            {
+                session.TryDisposeBounded(
+                    cleanupTimeout,
+                    () => disposeOverride(cleanupTimeout));
+            }
+            else
+            {
+                session.TryDisposeBounded(cleanupTimeout);
+            }
+
+            return new BackendFaultedException(
+                operation,
+                outcome,
+                triggeredIsolation: true);
+        }
+
+        private BackendFaultedException CreateFaultedException(
+            string operation,
+            bool triggeredIsolation) =>
+            new BackendFaultedException(
+                operation,
+                (ForceDisconnectOutcome)Volatile.Read(ref faultedOutcome),
+                triggeredIsolation);
+
+        private void ThrowIfDisposedOrFaulted(string operation)
+        {
+            ThrowIfDisposed();
+            if (IsFaulted)
+            {
+                throw CreateFaultedException(
+                    operation,
+                    triggeredIsolation: false);
+            }
+        }
+
+        private static bool IsEvaluationTimeoutException(Exception exception)
+        {
+            if (exception is OperationCanceledException)
+                return true;
+            if (exception is BackendEvaluationException evaluation)
+            {
+                return string.Equals(
+                    evaluation.DisplayMessage,
+                    "Evaluation timed out.",
+                    StringComparison.Ordinal);
+            }
+            return false;
+        }
+
+        private static Exception UnwrapSingleException(
+            AggregateException exception)
+        {
+            var flattened = exception.Flatten();
+            return flattened.InnerExceptions.Count == 1
+                ? flattened.InnerExceptions[0]
+                : exception.InnerException ?? exception;
+        }
+
+        private long MarkExecutionTransition(
+            bool resetStepIntoTarget,
+            bool clearFrames = false)
+        {
+            // Lock order: frameStateLock -> storeLock / controlTargetLock.
+            // Both nested locks are pure leaf memory locks.
+            lock (frameStateLock)
+            {
+                if (resetStepIntoTarget)
+                    Interlocked.Exchange(ref stepIntoTargetInFlight, 0);
+                var nextEpoch = Interlocked.Increment(ref stopEpoch);
+                if (clearFrames)
+                    ClearFramesLocked();
+                return nextEpoch;
+            }
+        }
+
+        private bool IsSameStopSnapshot(
+            long epochBeforeQuery,
+            Func<bool> canInspect) =>
+            Volatile.Read(ref stopEpoch) == epochBeforeQuery &&
+            canInspect();
+
+        private bool IsRunningTransitionException(
+            Exception exception,
+            long epochBeforeQuery,
+            Func<bool> canInspect)
+        {
+            if (exception is OperationCanceledException)
+                return false;
+            if (
+                exception is VMNotSuspendedException ||
+                exception is VMDisconnectedException)
+            {
+                return true;
+            }
+            return !IsSameStopSnapshot(epochBeforeQuery, canInspect);
+        }
+
+        private readonly struct CollectedStackFrame
+        {
+            public CollectedStackFrame(
+                Mono.Debugging.Client.StackFrame frame,
+                string methodName,
+                string fileName,
+                int line,
+                int column)
+            {
+                Frame = frame;
+                MethodName = methodName;
+                FileName = fileName;
+                Line = line;
+                Column = column;
+            }
+
+            public Mono.Debugging.Client.StackFrame Frame { get; }
+            public string MethodName { get; }
+            public string FileName { get; }
+            public int Line { get; }
+            public int Column { get; }
+        }
+
+        private void ClearFramesLocked()
         {
             objectValues.Clear();
             lock (controlTargetLock)
@@ -907,7 +1730,7 @@ namespace UnityDebugger.Adapter.Backend
 
         private void ThrowIfDisposed()
         {
-            if (disposed)
+            if (IsDisposed)
             {
                 throw new ObjectDisposedException(
                     nameof(SoftDebuggerSessionFacade));
@@ -932,6 +1755,7 @@ namespace UnityDebugger.Adapter.Backend
         private void TryGetUnityFrameValues(
             Mono.Debugging.Client.StackFrame frame,
             EvaluationOptions options,
+            InspectionTimeoutBudget budget,
             CancellationToken cancellationToken,
             out bool isUnityMainThread,
             out ObjectValue? activeScene,
@@ -959,6 +1783,7 @@ namespace UnityDebugger.Adapter.Backend
                     unityObjectType,
                     null,
                     mainThreadMethod,
+                    budget,
                     cancellationToken) as PrimitiveValue;
                 if (
                     mainThreadValue == null ||
@@ -973,10 +1798,12 @@ namespace UnityDebugger.Adapter.Backend
                 activeScene = TryGetActiveScene(
                     context,
                     options,
+                    budget,
                     cancellationToken);
                 thisGameObject = TryGetThisGameObject(
                     context,
                     options,
+                    budget,
                     cancellationToken);
             }
             catch (OperationCanceledException)
@@ -991,9 +1818,10 @@ namespace UnityDebugger.Adapter.Backend
             }
         }
 
-        private static ObjectValue? TryGetActiveScene(
+        private ObjectValue? TryGetActiveScene(
             SoftEvaluationContext context,
             EvaluationOptions options,
+            InspectionTimeoutBudget budget,
             CancellationToken cancellationToken)
         {
             try
@@ -1009,6 +1837,7 @@ namespace UnityDebugger.Adapter.Backend
                     sceneManagerType,
                     null,
                     method,
+                    budget,
                     cancellationToken);
                 return CreateLiteralObjectValue(
                     context,
@@ -1026,9 +1855,10 @@ namespace UnityDebugger.Adapter.Backend
             }
         }
 
-        private static ObjectValue? TryGetThisGameObject(
+        private ObjectValue? TryGetThisGameObject(
             SoftEvaluationContext context,
             EvaluationOptions options,
+            InspectionTimeoutBudget budget,
             CancellationToken cancellationToken)
         {
             try
@@ -1055,6 +1885,7 @@ namespace UnityDebugger.Adapter.Backend
                     getter.DeclaringType,
                     thisValue,
                     getter,
+                    budget,
                     cancellationToken);
                 return CreateLiteralObjectValue(
                     context,
@@ -1087,38 +1918,93 @@ namespace UnityDebugger.Adapter.Backend
             return null;
         }
 
-        private static Value? InvokeUnityMethod(
+        private Value? InvokeUnityMethod(
             SoftEvaluationContext context,
             TypeMirror type,
             ObjectMirror? instance,
             MethodMirror method,
+            InspectionTimeoutBudget budget,
             CancellationToken cancellationToken)
         {
+            var invokeOptions = InvokeOptions.DisableBreakpoints |
+                InvokeOptions.SingleThreaded;
+            return InvokeUnityMethodCore(
+                budget,
+                cancellationToken,
+                callback => instance == null
+                    ? type.BeginInvokeMethod(
+                        context.Thread,
+                        method,
+                        Array.Empty<Value>(),
+                        invokeOptions,
+                        callback,
+                        null)
+                    : instance.BeginInvokeMethod(
+                        context.Thread,
+                        method,
+                        Array.Empty<Value>(),
+                        invokeOptions,
+                        callback,
+                        null),
+                result => instance == null
+                    ? type.EndInvokeMethod(result)
+                    : instance.EndInvokeMethod(result));
+        }
+
+        internal Value? InvokeUnityMethodCore(
+            InspectionTimeoutBudget budget,
+            CancellationToken cancellationToken,
+            Func<AsyncCallback, IAsyncResult> beginInvoke,
+            Func<IAsyncResult, Value?> endInvoke)
+        {
+            var waitMilliseconds = budget.GetNestedOperationTimeoutMilliseconds(
+                InspectionTimeoutBudget.DefaultUnityInvokeTimeoutMilliseconds);
+            if (waitMilliseconds <= 0)
+            {
+                throw new OperationCanceledException(
+                    "No timeout budget remained for Unity method invocation.");
+            }
+
+            var completedFlag = 0;
+            void MarkCompleted()
+            {
+                if (Interlocked.Exchange(ref completedFlag, 1) == 0)
+                    Interlocked.Decrement(ref inFlightUnityInvokes);
+            }
+
+            Interlocked.Increment(ref inFlightUnityInvokes);
+            IAsyncResult asyncResult;
             try
             {
-                var invokeOptions = InvokeOptions.DisableBreakpoints |
-                    InvokeOptions.SingleThreaded;
-                var task = instance == null
-                    ? type.InvokeMethodAsync(
-                        context.Thread,
-                        method,
-                        Array.Empty<Value>(),
-                        invokeOptions)
-                    : instance.InvokeMethodAsync(
-                        context.Thread,
-                        method,
-                        Array.Empty<Value>(),
-                        invokeOptions);
-                if (
-                    !task.Wait(
-                        ReferenceUnityInvokeTimeoutMilliseconds,
-                        cancellationToken) ||
-                    task.IsCanceled ||
-                    task.IsFaulted)
+                asyncResult = beginInvoke(_ => MarkCompleted());
+            }
+            catch
+            {
+                MarkCompleted();
+                return null;
+            }
+
+            try
+            {
+                var signaled = WaitHandle.WaitAny(
+                    new[]
+                    {
+                        asyncResult.AsyncWaitHandle,
+                        cancellationToken.WaitHandle,
+                    },
+                    waitMilliseconds);
+                if (signaled == 0)
                 {
-                    return null;
+                    MarkCompleted();
+                    try
+                    {
+                        return endInvoke(asyncResult);
+                    }
+                    catch
+                    {
+                        return null;
+                    }
                 }
-                return task.Result;
             }
             catch (OperationCanceledException)
             {
@@ -1126,8 +2012,64 @@ namespace UnityDebugger.Adapter.Backend
             }
             catch
             {
-                return null;
+                if (asyncResult.IsCompleted)
+                {
+                    MarkCompleted();
+                    return null;
+                }
             }
+
+            var abortCompleted = false;
+            var abortGraceMilliseconds =
+                budget.RemainingCancelGraceMilliseconds;
+            if (
+                asyncResult is IInvokeAsyncResult abortable &&
+                abortGraceMilliseconds > 0)
+            {
+                Interlocked.Increment(ref inFlightUnityInvokes);
+                var abortTask = Task.Run(() =>
+                {
+                    try
+                    {
+                        abortable.Abort();
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref inFlightUnityInvokes);
+                    }
+                });
+                try
+                {
+                    abortCompleted =
+                        abortTask.Wait(abortGraceMilliseconds) &&
+                        !abortTask.IsFaulted &&
+                        !abortTask.IsCanceled;
+                }
+                catch
+                {
+                    abortCompleted = false;
+                }
+                if (!abortCompleted)
+                    UnitySoftDebuggerSession.ObserveLateFault(abortTask);
+            }
+
+            if (abortCompleted)
+            {
+                var remainingWaitForInvoke =
+                    budget.RemainingCancelGraceMilliseconds;
+                if (
+                    asyncResult.IsCompleted ||
+                    (remainingWaitForInvoke > 0 &&
+                        asyncResult.AsyncWaitHandle.WaitOne(
+                            remainingWaitForInvoke)))
+                {
+                    MarkCompleted();
+                    return null;
+                }
+            }
+
+            throw new OperationCanceledException(
+                "Unity method invocation did not complete or abort within the timeout budget.");
         }
 
         private static ObjectValue? CreateLiteralObjectValue(
