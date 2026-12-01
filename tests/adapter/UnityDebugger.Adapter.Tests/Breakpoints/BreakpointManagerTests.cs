@@ -58,7 +58,7 @@ namespace UnityDebugger.Adapter.Tests.Breakpoints
 
                 Assert.False(result[0].Verified);
                 Assert.Equal(
-                    "Symbols are not loaded.",
+                    "Breakpoint is pending binding.",
                     result[0].Message);
             }
         }
@@ -77,7 +77,7 @@ namespace UnityDebugger.Adapter.Tests.Breakpoints
                     new[] { new RequestedBreakpoint(12, null) });
 
                 Assert.False(initial[0].Verified);
-                Assert.Equal("Symbols are not loaded.", initial[0].Message);
+                Assert.Equal("Breakpoint is pending binding.", initial[0].Message);
 
                 backend.RaiseBreakpointChanged(
                     new BackendBreakpointChangedEventArgs(

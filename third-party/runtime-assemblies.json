@@ -46,7 +46,7 @@
     },
     {
       "path": "extension/adapter/win32-x64/Mono.Debugging.Soft.dll",
-      "sha256": "8f3bbedc5c646eebfaa4f15223792a12ed539d64cc48f1d001a4d2d19bcf01a8",
+      "sha256": "a952392866ab36a66f42d0bbd9e1ef9179e8eca3283381b5ad67900ddc85d461",
       "origin": "source-built:debugger-libs",
       "license": "MIT"
     },
@@ -94,7 +94,7 @@
     },
     {
       "path": "extension/adapter/win32-x64/UnityDebuggerPure.exe",
-      "sha256": "704da515d9d3511d138ff2db4f783f3f3aa9c114fc3a9f88a9f67b60a65ee2a8",
+      "sha256": "d7313a10c6caf1bde811d63e78999653c331133f5db000541dacf507618a5403",
       "origin": "project",
       "license": "MIT"
     },

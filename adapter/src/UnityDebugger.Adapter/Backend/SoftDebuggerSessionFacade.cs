@@ -568,7 +568,7 @@ namespace UnityDebugger.Adapter.Backend
                     0,
                     false,
                     breakpoint.Line,
-                    "Symbols are not loaded.");
+                    "Breakpoint could not be registered.");
             }
             ApplyBreakpointOptions(
                 value,
@@ -596,7 +596,7 @@ namespace UnityDebugger.Adapter.Backend
                     0,
                     false,
                     0,
-                    "Symbols are not loaded.");
+                    "Breakpoint could not be registered.");
             }
             return RegisterBreakpoint(value, 0);
         }
@@ -616,6 +616,40 @@ namespace UnityDebugger.Adapter.Backend
                 breakpointIds.Remove(value);
             }
             session.Breakpoints.Remove(value);
+        }
+
+        internal int GetActiveBreakpointRequestCount(long backendBreakpointId)
+        {
+            BreakEvent? value;
+            lock (breakpointLock)
+            {
+                if (!breakpoints.TryGetValue(backendBreakpointId, out value))
+                    return 0;
+            }
+            return session.GetActiveBreakpointRequestCount(value);
+        }
+
+        internal int GetEnabledBreakpointRequestCount(long backendBreakpointId)
+        {
+            BreakEvent? value;
+            lock (breakpointLock)
+            {
+                if (!breakpoints.TryGetValue(backendBreakpointId, out value))
+                    return 0;
+            }
+            return session.GetEnabledBreakpointRequestCount(value);
+        }
+
+        internal void SetBreakpointEnabled(long backendBreakpointId, bool enabled)
+        {
+            BreakEvent? value;
+            lock (breakpointLock)
+            {
+                if (!breakpoints.TryGetValue(backendBreakpointId, out value))
+                    return;
+            }
+            value.Enabled = enabled;
+            value.CommitChanges();
         }
 
         public IReadOnlyList<BackendStepInTarget> GetStepInTargets(
@@ -734,16 +768,69 @@ namespace UnityDebugger.Adapter.Backend
         {
             var status = observedStatus ?? value.GetStatus(session);
             var verified = status == BreakEventStatus.Bound;
+            var rawMessage = verified ? null : value.GetStatusMessage(session);
+            var message = FormatBreakpointStatusMessage(
+                status,
+                value is FunctionBreakpoint,
+                rawMessage);
             return new BackendBoundBreakpoint(
                 id,
                 verified,
                 line,
-                verified
-                    ? null
-                    : status == BreakEventStatus.NotBound ||
-                      status == BreakEventStatus.Disconnected
-                        ? "Symbols are not loaded."
-                        : "Breakpoint could not be bound.");
+                message);
+        }
+
+        internal static string? FormatBreakpointStatusMessage(
+            BreakEventStatus status,
+            bool isFunctionBreakpoint,
+            string? rawStatusMessage)
+        {
+            if (status == BreakEventStatus.Bound)
+                return null;
+
+            if (!string.IsNullOrWhiteSpace(rawStatusMessage) &&
+                !IsDefaultSessionStatusMessage(rawStatusMessage!))
+            {
+                return rawStatusMessage;
+            }
+
+            switch (status)
+            {
+                case BreakEventStatus.Disconnected:
+                    return "Debugger is not connected.";
+                case BreakEventStatus.NotBound:
+                    return isFunctionBreakpoint
+                        ? "Function not yet found or type not loaded."
+                        : "Breakpoint is pending binding.";
+                case BreakEventStatus.Invalid:
+                    return isFunctionBreakpoint
+                        ? "Function breakpoint is invalid."
+                        : "No executable code is associated with this location.";
+                case BreakEventStatus.BindError:
+                    return "Breakpoint could not be bound.";
+                default:
+                    return "Breakpoint could not be bound.";
+            }
+        }
+
+        private static bool IsDefaultSessionStatusMessage(string message)
+        {
+            return string.Equals(
+                    message,
+                    "The breakpoint could not be bound",
+                    StringComparison.Ordinal) ||
+                string.Equals(
+                    message,
+                    "The breakpoint location is invalid. Perhaps the source line does not contain any statements, or the source does not correspond to the current binary",
+                    StringComparison.Ordinal) ||
+                string.Equals(
+                    message,
+                    "The breakpoint could not yet be bound to a valid location",
+                    StringComparison.Ordinal) ||
+                string.Equals(
+                    message,
+                    "The breakpoint will not currently be hit",
+                    StringComparison.Ordinal);
         }
 
         private void OnBreakEventStatusChanged(

@@ -94,6 +94,42 @@ namespace UnityDebugger.Adapter.Tests.Dap
             }
         }
 
+        [Fact]
+        public void MultiLocationFunctionBreakpointHitsReportConsistentSingleLogicalId()
+        {
+            var backend = new FakeDebuggerBackend();
+            var session = AttachedSession(backend);
+            using (var recorder = new DapTestProtocol.Recorder(session))
+            {
+                var responseMessages = recorder.Send(
+                    FunctionRequest("Demo.Outer.Inner.Run"));
+                var logicalId = DapTestProtocol.Required<long>(
+                    DapTestProtocol.Response(
+                        responseMessages,
+                        "setFunctionBreakpoints")
+                        .SelectToken("body.breakpoints[0].id"));
+                var backendId = backend.ActiveBreakpointIds.Single();
+
+                // Simulate two hits from two bound runtime locations of the same logical function breakpoint.
+                for (int i = 0; i < 2; i++)
+                {
+                    backend.RaiseStopped(
+                        new BackendStoppedEventArgs(
+                            BackendStopReason.Breakpoint,
+                            17,
+                            null,
+                            new[] { backendId, backendId }));
+                    var stopped = DapTestProtocol.Events(
+                        recorder.Capture(),
+                        "stopped").Single();
+                    var hitIds = stopped.SelectToken("body.hitBreakpointIds")!
+                        .Values<long>()
+                        .ToArray();
+                    Assert.Equal(new[] { logicalId }, hitIds);
+                }
+            }
+        }
+
         private static JObject FunctionRequest(string name) =>
             DapTestProtocol.Request(
                 "setFunctionBreakpoints",

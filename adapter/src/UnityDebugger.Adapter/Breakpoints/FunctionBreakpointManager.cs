@@ -58,7 +58,8 @@ namespace UnityDebugger.Adapter.Breakpoints
 
     internal sealed class FunctionBreakpointManager : IDisposable
     {
-        private const string PendingMessage = "Symbols are not loaded.";
+        private const string PendingMessage =
+            "Breakpoint is pending binding.";
         private readonly IDebuggerBackend backend;
         private readonly BreakpointIdAllocator idAllocator;
         private readonly object bindingLock = new object();
