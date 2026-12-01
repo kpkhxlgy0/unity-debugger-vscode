@@ -170,12 +170,28 @@ namespace Mono.Debugging.Soft
 			public Location Target { get; set; }
 		}
 
+		sealed class CachedTypeRecord
+		{
+			public TypeMirror Type;
+			public AssemblyMirror Assembly;
+			public string FullName;
+			public bool IsNested;
+			public string NestedAlias;
+			public string[] SourceFiles;
+		}
+
+		readonly object typeCacheLock = new object ();
+		readonly object breakpointsLock = new object ();
 		readonly Dictionary<AppDomainMirror, HashSet<AssemblyMirror>> domainAssembliesToUnload = new Dictionary<AppDomainMirror, HashSet<AssemblyMirror>> ();
 		readonly Dictionary<Tuple<TypeMirror, string>, MethodMirror[]> overloadResolveCache = new Dictionary<Tuple<TypeMirror, string>, MethodMirror[]> ();
 		readonly Dictionary<string, List<TypeMirror>> source_to_type = new Dictionary<string, List<TypeMirror>> (PathComparer);
 		readonly Dictionary<long,ObjectMirror> activeExceptionsByThread = new Dictionary<long, ObjectMirror> ();
 		readonly Dictionary<EventRequest, BreakInfo> breakpoints = new Dictionary<EventRequest, BreakInfo> ();
 		readonly Dictionary<TypeMirror, string[]> type_to_source = new Dictionary<TypeMirror, string[]> ();
+		readonly Dictionary<TypeMirror, CachedTypeRecord> typeRecords = new Dictionary<TypeMirror, CachedTypeRecord> ();
+		readonly Dictionary<TypeMirror, TypeMirror[]> nestedTypesCache = new Dictionary<TypeMirror, TypeMirror[]> ();
+		readonly Dictionary<TypeMirror, AssemblyMirror> nestedTypesOwnerAssembly = new Dictionary<TypeMirror, AssemblyMirror> ();
+		readonly HashSet<AssemblyMirror> unloadedAssemblies = new HashSet<AssemblyMirror> ();
 		readonly Dictionary<string, List<TypeMirror>> aliases = new Dictionary<string, List<TypeMirror>> ();
 		readonly Dictionary<string, List<TypeMirror>> types = new Dictionary<string, List<TypeMirror>> ();
 		readonly LinkedList<List<Event>> queuedEventSets = new LinkedList<List<Event>> ();
@@ -838,23 +854,28 @@ namespace Mono.Debugging.Soft
 
 		public TypeMirror GetType (string fullName)
 		{
-			List<TypeMirror> typesList;
-
-			if (!types.TryGetValue (fullName, out typesList))
-				aliases.TryGetValue (fullName, out typesList);
-			if (typesList == null)
-				return null;
-			if (typesList.Count == 1)
-				return typesList [0];
+			TypeMirror[] typesSnapshot;
+			lock (typeCacheLock) {
+				List<TypeMirror> typesList;
+				if (!types.TryGetValue (fullName, out typesList))
+					aliases.TryGetValue (fullName, out typesList);
+				if (typesList == null || typesList.Count == 0)
+					return null;
+				if (typesList.Count == 1)
+					return typesList [0];
+				typesSnapshot = typesList.ToArray ();
+			}
 			//Idea here is... If we have multiple types with same name... they must be in different .dlls
 			//so find 1st matching assembly with stackframes and then return type that belongs to that assembly
-			var assembly = current_thread.GetFrames ().Select (f => f.Method.DeclaringType.Assembly).FirstOrDefault (asm => typesList.Select (t => t.Assembly).Contains (asm));
-			return typesList.FirstOrDefault (t => t.Assembly == assembly) ?? typesList.FirstOrDefault ();
+			var assembly = current_thread.GetFrames ().Select (f => f.Method.DeclaringType.Assembly).FirstOrDefault (asm => typesSnapshot.Select (t => t.Assembly).Contains (asm));
+			return typesSnapshot.FirstOrDefault (t => t.Assembly == assembly) ?? typesSnapshot.FirstOrDefault ();
 		}
 
 		public IEnumerable<TypeMirror> GetAllTypes ()
 		{
-			return types.Values.SelectMany (l => l);
+			lock (typeCacheLock) {
+				return types.Values.SelectMany (l => l).ToArray ();
+			}
 		}
 
 		protected override bool AllowBreakEventChanges {
@@ -1434,9 +1455,48 @@ namespace Mono.Debugging.Soft
 			}
 		}
 
+		public int GetActiveBreakpointRequestCount (BreakEvent breakEvent)
+		{
+			if (breakEvent == null)
+				return 0;
+
+			lock (breakpointsLock) {
+				int count = 0;
+				foreach (var pair in breakpoints) {
+					if (ReferenceEquals (pair.Value.EffectiveBreakEvent, breakEvent))
+						count++;
+				}
+				return count;
+			}
+		}
+
+		public int GetEnabledBreakpointRequestCount (BreakEvent breakEvent)
+		{
+			if (breakEvent == null)
+				return 0;
+
+			EventRequest[] matching;
+			lock (breakpointsLock) {
+				matching = breakpoints
+					.Where (pair => ReferenceEquals (pair.Value.EffectiveBreakEvent, breakEvent))
+					.Select (pair => pair.Key)
+					.ToArray ();
+			}
+
+			int count = 0;
+			foreach (var req in matching) {
+				if (req.Enabled)
+					count++;
+			}
+			return count;
+		}
+
 		protected override BreakEventInfo OnInsertBreakEvent (BreakEvent breakEvent)
 		{
-			var breakInfo = new BreakInfo ();
+			var breakInfo = new BreakInfo {
+				RequestedBreakEvent = breakEvent,
+				DesiredEnabled = breakEvent.Enabled
+			};
 
 			if (HasExited) {
 				breakInfo.SetStatus (BreakEventStatus.Disconnected, null);
@@ -1444,24 +1504,25 @@ namespace Mono.Debugging.Soft
 			}
 
 			if (breakEvent is FunctionBreakpoint function) {
-				foreach (var method in FindMethodsByName (function.FunctionName, function.ParamTypes)) {
-					if (!ResolveFunctionBreakpoint (breakInfo, function, method)) {
-						breakInfo.SetStatus (BreakEventStatus.NotBound, null);
-					}
+				if (!FunctionBreakpointNameResolver.TryParse (function.FunctionName, out var parsed)) {
+					breakInfo.SetStatus (BreakEventStatus.Invalid, "Invalid function breakpoint name.");
+					return breakInfo;
 				}
 
-				// FIXME: handle types like GenericType<>, GenericType<SomeOtherType>, and GenericType<...>+NestedGenricType<...>
-				var openParen = function.FunctionName.IndexOf ('(');
-				int dot;
+				breakInfo.ParsedFunction = parsed;
+				breakInfo.TypeName = parsed.NormalizedTypeName;
 
-				if (openParen != -1) {
-					//Handle stuff like SomeNamespace.SomeType.Method(SomeOtherNamespace.SomeOtherType)
-					dot = function.FunctionName.LastIndexOf ('.', openParen);
-				} else {
-					dot = function.FunctionName.LastIndexOf ('.');
+				var effectiveParamTypes = function.ParamTypes ?? parsed.InlineParamTypes;
+				var matchedMethods = FindFunctionBreakpointMatches (parsed, effectiveParamTypes);
+
+				bool boundAny = false;
+				foreach (var method in matchedMethods) {
+					ResolveFunctionBreakpoint (breakInfo, function, method);
+					boundAny = true;
 				}
-				if (dot != -1)
-					breakInfo.TypeName = function.FunctionName.Substring (0, dot);
+
+				if (!boundAny)
+					breakInfo.SetStatus (BreakEventStatus.NotBound, null);
 
 				lock (pending_bes) {
 					pending_bes.Add (breakInfo);
@@ -1473,8 +1534,10 @@ namespace Mono.Debugging.Soft
 
 				if ((location = FindLocationByILOffset (instruction, instruction.FileName, out _, out var insideTypeRange)) != null) {
 					breakInfo.Location = location;
-					InsertBreakpoint (instruction, breakInfo);
-					breakInfo.SetStatus (BreakEventStatus.Bound, null);
+					if (InsertBreakpoint (instruction, breakInfo) || breakInfo.HasActiveRequests)
+						breakInfo.SetStatus (BreakEventStatus.Bound, null);
+					else
+						breakInfo.SetStatus (BreakEventStatus.NotBound, null);
 				} else if (insideTypeRange)
 					breakInfo.SetStatus (BreakEventStatus.Invalid, null);
 				else
@@ -1495,9 +1558,10 @@ namespace Mono.Debugging.Soft
 															GetPrettyMethodName (location.Method), location.ILOffset));
 
 					breakInfo.Location = location;
-					InsertBreakpoint (breakpoint, breakInfo);
-					found = true;
-					breakInfo.SetStatus (BreakEventStatus.Bound, null);
+					if (InsertBreakpoint (breakpoint, breakInfo) || breakInfo.HasActiveRequests) {
+						found = true;
+						breakInfo.SetStatus (BreakEventStatus.Bound, null);
+					}
 				}
 
 				lock (pending_bes) {
@@ -1511,23 +1575,37 @@ namespace Mono.Debugging.Soft
 						breakInfo.SetStatus (BreakEventStatus.NotBound, null);
 				}
 			} else if (breakEvent is Catchpoint catchpoint) {
-				if (!types.ContainsKey (catchpoint.ExceptionName)) {
+				bool hasCachedType;
+				lock (typeCacheLock) {
+					hasCachedType = types.ContainsKey (catchpoint.ExceptionName);
+				}
+				if (!hasCachedType) {
 					//
 					// Same as in FindLocationByFile (), fetch types matching the type name
 					if (vm.Version.AtLeast (2, 9)) {
-						foreach (TypeMirror t in vm.GetTypes (catchpoint.ExceptionName, false))
+						foreach (TypeMirror t in SafeGetTypesByName (catchpoint.ExceptionName))
 							ProcessType (t);
 					}
 				}
 
-				List<TypeMirror> typesList;
-				if (types.TryGetValue (catchpoint.ExceptionName, out typesList)) {
-					foreach (var type in typesList)
-						InsertCatchpoint (catchpoint, breakInfo, type);
-					breakInfo.SetStatus (BreakEventStatus.Bound, null);
-				} else {
-					breakInfo.SetStatus (BreakEventStatus.NotBound, null);
+				TypeMirror[] matchedTypes = null;
+				lock (typeCacheLock) {
+					if (types.TryGetValue (catchpoint.ExceptionName, out var typesList))
+						matchedTypes = typesList.ToArray ();
 				}
+
+				bool boundAnyCatchpoint = false;
+				if (matchedTypes != null && matchedTypes.Length > 0) {
+					foreach (var type in matchedTypes) {
+						if (InsertCatchpoint (catchpoint, breakInfo, type))
+							boundAnyCatchpoint = true;
+					}
+				}
+
+				if (boundAnyCatchpoint || breakInfo.HasActiveRequests)
+					breakInfo.SetStatus (BreakEventStatus.Bound, null);
+				else
+					breakInfo.SetStatus (BreakEventStatus.NotBound, null);
 
 				breakInfo.TypeName = catchpoint.ExceptionName;
 				lock (pending_bes) {
@@ -1544,7 +1622,10 @@ namespace Mono.Debugging.Soft
 			 * TypeLoad events lead to too much wire traffic + suspend/resume work, so
 			 * filter them using the file names used by pending breakpoints.
 			 */
-			if (vm.Version.AtLeast (2, 9)) {
+			if (HasExited || vm == null || !vm.Version.AtLeast (2, 9))
+				return;
+
+			try {
 				string [] sourceFileList;
 				lock (pending_bes) {
 					sourceFileList = pending_bes.Where (b => b.FileName != null).SelectMany ((b, i) => new [] {
@@ -1571,11 +1652,22 @@ namespace Mono.Debugging.Soft
 					typeLoadReq.Enabled = false;
 					typeLoadReq.SourceFileFilter = sourceFileList;
 					typeLoadReq.Enabled = true;
+				} else if (typeLoadReq != null) {
+					typeLoadReq.Enabled = false;
 				}
 
 				string [] typeNameList;
 				lock (pending_bes) {
-					typeNameList = pending_bes.Where (b => b.TypeName != null).Select (b => b.TypeName).ToArray ();
+					var filterNames = new HashSet<string> (StringComparer.Ordinal);
+					foreach (var b in pending_bes) {
+						if (b.ParsedFunction != null) {
+							foreach (var filterName in b.ParsedFunction.TypeLoadFilterNames)
+								filterNames.Add (filterName);
+						} else if (b.TypeName != null) {
+							filterNames.Add (b.TypeName);
+						}
+					}
+					typeNameList = filterNames.ToArray ();
 				}
 				if (typeNameList.Length > 0) {
 					// Use a separate request since the filters are ANDed together
@@ -1585,29 +1677,35 @@ namespace Mono.Debugging.Soft
 					typeLoadTypeNameReq.Enabled = false;
 					typeLoadTypeNameReq.TypeNameFilter = typeNameList;
 					typeLoadTypeNameReq.Enabled = true;
+				} else if (typeLoadTypeNameReq != null) {
+					typeLoadTypeNameReq.Enabled = false;
 				}
+			} catch (VMDisconnectedException) {
+			} catch (ObjectCollectedException) {
 			}
 		}
 
 		private Location FindLocationByILOffset (InstructionBreakpoint bp, string filename, out bool isGeneric, out bool insideTypeRange)
 		{
-			var typesInFile = new List<TypeMirror> ();
-
 			AddFileToSourceMapping (filename);
 
 			insideTypeRange = true;
 			isGeneric = false;
 
-			lock (source_to_type) {
-				if (source_to_type.TryGetValue (filename, out typesInFile)) {
-					foreach (var type in typesInFile) {
-						var method = type.GetMethod (bp.MethodName);
-						if (method != null) {
-							foreach (var location in method.Locations) {
-								if (location.ILOffset == bp.ILOffset) {
-									isGeneric = type.IsGenericType;
-									return location;
-								}
+			TypeMirror[] typesSnapshot = null;
+			lock (typeCacheLock) {
+				if (source_to_type.TryGetValue (filename, out var typesInFile))
+					typesSnapshot = typesInFile.ToArray ();
+			}
+
+			if (typesSnapshot != null) {
+				foreach (var type in typesSnapshot) {
+					var method = type.GetMethod (bp.MethodName);
+					if (method != null) {
+						foreach (var location in method.Locations) {
+							if (location.ILOffset == bp.ILOffset) {
+								isGeneric = type.IsGenericType;
+								return location;
 							}
 						}
 					}
@@ -1619,36 +1717,86 @@ namespace Mono.Debugging.Soft
 
 		protected override void OnRemoveBreakEvent (BreakEventInfo eventInfo)
 		{
-			if (HasExited)
-				return;
-
 			var bi = (BreakInfo) eventInfo;
-			if (bi.Requests.Count != 0) {
-				foreach (var request in bi.Requests.Keys) {
-					request.Enabled = false;
-					breakpoints.Remove (request);
-				}
-
-				RemoveQueuedBreakEvents (bi.Requests);
+			EventRequest[] requestsToDisable;
+			lock (bi.SyncRoot) {
+				bi.Removed = true;
+				bi.DesiredEnabled = false;
+				requestsToDisable = bi.Requests.Keys.ToArray ();
+				bi.Requests.Clear ();
+				bi.RequestLocationKeys.Clear ();
+				bi.BoundLocations.Clear ();
+				bi.BoundCatchpointTypes.Clear ();
 			}
 
 			lock (pending_bes) {
 				pending_bes.Remove (bi);
 			}
+
+			if (requestsToDisable.Length != 0) {
+				lock (breakpointsLock) {
+					foreach (var request in requestsToDisable)
+						breakpoints.Remove (request);
+				}
+
+				if (!HasExited) {
+					foreach (var request in requestsToDisable)
+						SafeSetRequestEnabled (request, false);
+
+					RemoveQueuedBreakEvents (requestsToDisable);
+				}
+			}
+
+			UpdateTypeLoadFilters ();
 		}
 
 		protected override void OnEnableBreakEvent (BreakEventInfo eventInfo, bool enable)
 		{
+			var bi = (BreakInfo) eventInfo;
+			EventRequest[] requestsSnapshot;
+			lock (bi.SyncRoot) {
+				if (bi.Removed)
+					return;
+				bi.DesiredEnabled = enable;
+				requestsSnapshot = bi.Requests.Keys.ToArray ();
+			}
+
 			if (HasExited)
 				return;
 
-			var bi = (BreakInfo) eventInfo;
-			if (bi.Requests.Count != 0) {
-				foreach (var request in bi.Requests.Keys)
-					request.Enabled = enable;
+			if (requestsSnapshot.Length != 0) {
+				foreach (var request in requestsSnapshot)
+					SafeSetRequestEnabled (request, enable);
 
 				if (!enable)
-					RemoveQueuedBreakEvents (bi.Requests);
+					RemoveQueuedBreakEvents (requestsSnapshot);
+			}
+		}
+
+		static bool SafeSetRequestEnabled (EventRequest request, bool enable)
+		{
+			if (request == null)
+				return false;
+			try {
+				request.Enabled = enable;
+				return true;
+			} catch (VMDisconnectedException) {
+				return false;
+			} catch (ObjectCollectedException) {
+				return false;
+			} catch (CommandException ex) {
+				if (ex.ErrorCode != ErrorCode.ERR_UNLOADED)
+					throw;
+				return false;
+			}
+		}
+
+		bool IsAssemblyUnloaded (AssemblyMirror assembly)
+		{
+			if (assembly == null)
+				return false;
+			lock (typeCacheLock) {
+				return unloadedAssemblies.Contains (assembly);
 			}
 		}
 
@@ -1656,41 +1804,224 @@ namespace Mono.Debugging.Soft
 		{
 		}
 
-		void InsertBreakpoint (Breakpoint bp, BreakInfo bi)
+		bool InsertBreakpoint (Breakpoint bp, BreakInfo bi)
 		{
-			InsertBreakpoint (bp, bi, bi.Location.Method, bi.Location.ILOffset);
+			return InsertBreakpoint (bp, bi, bi.Location.Method, bi.Location.ILOffset);
 		}
 
-		void InsertBreakpoint (Breakpoint bp, BreakInfo bi, MethodMirror method, int ilOffset)
+		bool InsertBreakpoint (Breakpoint bp, BreakInfo bi, MethodMirror method, int ilOffset)
 		{
-			EventRequest request;
+			if (HasExited)
+				return false;
 
-			request = vm.SetBreakpoint (method, ilOffset);
-			request.Enabled = bp.Enabled;
-			bi.Requests.Add (request, method.DeclaringType.Assembly);
+			var locationKey = new BoundLocationKey (method, ilOffset);
+			lock (bi.SyncRoot) {
+				if (bi.Removed || !bi.BoundLocations.Add (locationKey))
+					return false;
+			}
 
-			breakpoints [request] = bi;
+			AssemblyMirror assembly;
+			BreakpointEventRequest request;
+			try {
+				assembly = method.DeclaringType.Assembly;
+				if (IsAssemblyUnloaded (assembly)) {
+					lock (bi.SyncRoot) {
+						bi.BoundLocations.Remove (locationKey);
+					}
+					return false;
+				}
+				request = vm.CreateBreakpointRequest (method, ilOffset);
+			} catch {
+				lock (bi.SyncRoot) {
+					bi.BoundLocations.Remove (locationKey);
+				}
+				throw;
+			}
 
-			if (bi.Location != null && (bi.Location.LineNumber != bp.Line || bi.Location.ColumnNumber != bp.Column))
+			// Register in lookup table before enabling so an immediate hit on another thread finds BreakInfo.
+			lock (breakpointsLock) {
+				breakpoints [request] = bi;
+			}
+
+			bool shouldEnable = false;
+			bool abortedBeforeEnable = IsAssemblyUnloaded (assembly);
+			lock (bi.SyncRoot) {
+				if (bi.Removed || abortedBeforeEnable) {
+					abortedBeforeEnable = true;
+					bi.BoundLocations.Remove (locationKey);
+				} else {
+					bi.Requests.Add (request, assembly);
+					bi.RequestLocationKeys.Add (request, locationKey);
+					shouldEnable = bi.DesiredEnabled;
+				}
+			}
+
+			if (abortedBeforeEnable) {
+				lock (breakpointsLock) {
+					breakpoints.Remove (request);
+				}
+				return false;
+			}
+
+			if (shouldEnable) {
+				try {
+					request.Enable ();
+				} catch {
+					lock (bi.SyncRoot) {
+						bi.Requests.Remove (request);
+						bi.RequestLocationKeys.Remove (request);
+						bi.BoundLocations.Remove (locationKey);
+					}
+					lock (breakpointsLock) {
+						breakpoints.Remove (request);
+					}
+					throw;
+				}
+			}
+
+			if (!ReconcileRequestLifecycle (bi, request, assembly, locationKey, null))
+				return false;
+
+			if (!(bp is FunctionBreakpoint) && bi.Location != null && (bi.Location.LineNumber != bp.Line || bi.Location.ColumnNumber != bp.Column))
 				bi.AdjustBreakpointLocation (bi.Location.LineNumber, bi.Location.ColumnNumber);
+
+			return true;
 		}
 
-		void InsertCatchpoint (Catchpoint cp, BreakInfo bi, TypeMirror excType)
+		bool InsertCatchpoint (Catchpoint cp, BreakInfo bi, TypeMirror excType)
 		{
+			if (HasExited)
+				return false;
+
+			AssemblyMirror assembly = excType.Assembly;
+			if (IsAssemblyUnloaded (assembly))
+				return false;
+
+			lock (bi.SyncRoot) {
+				if (bi.Removed || bi.BoundCatchpointTypes.ContainsKey (excType))
+					return false;
+				bi.BoundCatchpointTypes.Add (excType, assembly);
+			}
+
 			ExceptionEventRequest request;
+			try {
+				request = vm.CreateExceptionRequest (excType, true, true);
+				//Commenting Count so we have better control of counting
+				//because VM only allows count equal to some number but we need also
+				//lower, greater, equal or greater...
+				//Plus some day we might want to put filtering before counting...
+				//request.Count = cp.HitCount; // Note: need to set HitCount *before* enabling
+				if (vm.Version.AtLeast (2, 25))
+					request.IncludeSubclasses = cp.IncludeSubclasses; // Note: need to set IncludeSubclasses *before* enabling
+			} catch {
+				lock (bi.SyncRoot) {
+					bi.BoundCatchpointTypes.Remove (excType);
+				}
+				throw;
+			}
 
-			request = vm.CreateExceptionRequest (excType, true, true);
-			//Commenting Count so we have better control of counting
-			//because VM only allows count equal to some number but we need also
-			//lower, greater, equal or greater...
-			//Plus some day we might want to put filtering before counting...
-			//request.Count = cp.HitCount; // Note: need to set HitCount *before* enabling
-			if (vm.Version.AtLeast (2, 25))
-				request.IncludeSubclasses = cp.IncludeSubclasses; // Note: need to set IncludeSubclasses *before* enabling
-			request.Enabled = cp.Enabled;
-			bi.Requests.Add (request, excType.Assembly);
+			lock (breakpointsLock) {
+				breakpoints[request] = bi;
+			}
 
-			breakpoints[request] = bi;
+			bool shouldEnable = false;
+			bool abortedBeforeEnable = IsAssemblyUnloaded (assembly);
+			lock (bi.SyncRoot) {
+				if (bi.Removed || abortedBeforeEnable) {
+					abortedBeforeEnable = true;
+					bi.BoundCatchpointTypes.Remove (excType);
+				} else {
+					bi.Requests.Add (request, assembly);
+					shouldEnable = bi.DesiredEnabled;
+				}
+			}
+
+			if (abortedBeforeEnable) {
+				lock (breakpointsLock) {
+					breakpoints.Remove (request);
+				}
+				return false;
+			}
+
+			if (shouldEnable) {
+				try {
+					request.Enable ();
+				} catch {
+					lock (bi.SyncRoot) {
+						bi.Requests.Remove (request);
+						bi.BoundCatchpointTypes.Remove (excType);
+					}
+					lock (breakpointsLock) {
+						breakpoints.Remove (request);
+					}
+					throw;
+				}
+			}
+
+			return ReconcileRequestLifecycle (bi, request, assembly, null, excType);
+		}
+
+		bool ReconcileRequestLifecycle (
+			BreakInfo bi,
+			EventRequest request,
+			AssemblyMirror assembly,
+			BoundLocationKey? locationKey,
+			TypeMirror catchpointType)
+		{
+			while (true) {
+				bool cancel = false;
+				bool desiredEnabled;
+				bool exitedOrUnloaded = HasExited || IsAssemblyUnloaded (assembly);
+
+				lock (bi.SyncRoot) {
+					if (bi.Removed || exitedOrUnloaded) {
+						cancel = true;
+						bi.Requests.Remove (request);
+						if (locationKey.HasValue) {
+							bi.RequestLocationKeys.Remove (request);
+							bi.BoundLocations.Remove (locationKey.Value);
+						}
+						if (catchpointType != null)
+							bi.BoundCatchpointTypes.Remove (catchpointType);
+						desiredEnabled = false;
+					} else {
+						desiredEnabled = bi.DesiredEnabled;
+					}
+				}
+
+				if (cancel) {
+					lock (breakpointsLock) {
+						breakpoints.Remove (request);
+					}
+					if (!HasExited) {
+						SafeSetRequestEnabled (request, false);
+						RemoveQueuedBreakEvents (new[] { request });
+					}
+					return false;
+				}
+
+				if (request.Enabled == desiredEnabled)
+					return true;
+
+				if (!SafeSetRequestEnabled (request, desiredEnabled)) {
+					lock (bi.SyncRoot) {
+						bi.Requests.Remove (request);
+						if (locationKey.HasValue) {
+							bi.RequestLocationKeys.Remove (request);
+							bi.BoundLocations.Remove (locationKey.Value);
+						}
+						if (catchpointType != null)
+							bi.BoundCatchpointTypes.Remove (catchpointType);
+					}
+					lock (breakpointsLock) {
+						breakpoints.Remove (request);
+					}
+					return false;
+				}
+
+				if (!desiredEnabled && !HasExited)
+					RemoveQueuedBreakEvents (new[] { request });
+			}
 		}
 
 		#region ExceptionRequest
@@ -1704,21 +2035,29 @@ namespace Mono.Debugging.Soft
 		public void EnableException(string exceptionType, bool caught = true)
 		{
 			lock (exceptionRequests) {
-				if (!types.ContainsKey (exceptionType)) {
+				bool hasCached;
+				lock (typeCacheLock) {
+					hasCached = types.ContainsKey (exceptionType);
+				}
+				if (!hasCached) {
 					if (vm.Version.AtLeast (2, 9)) {
 						try {
 							foreach (TypeMirror t in vm.GetTypes (exceptionType, false))
 								ProcessType (t);
 						}
-						catch (CommandException exc) {
+						catch (CommandException) {
 							if (outputOptions.ExceptionMessage)
 								OnDebuggerOutput (false, string.Format ("Error while parsing type ‘{0}’.\n", exceptionType));
 						}
 					}
 				}
 
-				if (types.TryGetValue(exceptionType, out var typemirrors)) {
-					var exception = typemirrors.First();
+				TypeMirror exception = null;
+				lock (typeCacheLock) {
+					if (types.TryGetValue (exceptionType, out var typemirrors) && typemirrors.Count > 0)
+						exception = typemirrors[0];
+				}
+				if (exception != null) {
 					var request = vm.CreateExceptionRequest (exception, caught, true, false);
 					request.Enable();
 					exceptionRequests[exceptionType] = request;
@@ -1764,31 +2103,7 @@ namespace Mono.Debugging.Soft
 
 		static bool CheckTypeName (string typeName, string name)
 		{
-			// if the name provided is empty, it matches anything.
-			if (string.IsNullOrEmpty (name))
-				return true;
-
-			if (name.StartsWith ("global::", StringComparison.Ordinal)) {
-				if (typeName != name.Substring ("global::".Length))
-					return false;
-			} else if (name.StartsWith ("::", StringComparison.Ordinal)) {
-				if (typeName != name.Substring ("::".Length))
-					return false;
-			} else {
-				// be a little more flexible with what we match... i.e. "Console" should match "System.Console"
-				if (typeName != null && typeName.Length > name.Length) {
-					if (!typeName.EndsWith (name, StringComparison.Ordinal))
-						return false;
-
-					char delim = typeName[typeName.Length - name.Length];
-					if (delim != '.' && delim != '+')
-						return false;
-				} else if (typeName != name) {
-					return false;
-				}
-			}
-
-			return true;
+			return FunctionBreakpointNameResolver.CheckTypeName (typeName, name);
 		}
 
 		static bool CheckTypeName (TypeMirror type, string name)
@@ -1893,44 +2208,169 @@ namespace Mono.Debugging.Soft
 		//If paramType == null all overloads are returned
 		IEnumerable<MethodMirror> FindMethodsByName (string function, string[] paramTypes)
 		{
-			if (!started)
+			if (!FunctionBreakpointNameResolver.TryParse (function, out var parsed))
 				yield break;
 
+			var effectiveParamTypes = paramTypes ?? parsed.InlineParamTypes;
+			foreach (var method in FindFunctionBreakpointMatches (parsed, effectiveParamTypes))
+				yield return method;
+		}
+
+		List<MethodMirror> FindFunctionBreakpointMatches (ParsedFunctionBreakpoint parsed, string[] paramTypes)
+		{
+			var matchedMethods = new List<MethodMirror> ();
+			if (!started || parsed == null)
+				return matchedMethods;
+
+			var candidateTypes = new HashSet<TypeMirror> ();
 			if (vm.Version.AtLeast (2, 9)) {
-				var bracket = function.IndexOf ('(');
-				int dot;
-				if (bracket != -1) {
-					//Handle stuff like SomeNamespace.SomeType.Method(SomeOtherNamespace.SomeOtherType)
-					dot = function.LastIndexOf ('.', bracket);
-				} else {
-					dot = function.LastIndexOf ('.');
-				}
-				if (dot == -1 || dot + 1 == function.Length)
-					yield break;
-
-				// FIXME: handle types like GenericType<>, GenericType<SomeOtherType>, and GenericType<...>+NestedGenricType<...>
-				string methodName;
-				string typeName = function.Substring (0, dot);
-				if (bracket == -1) {
-					methodName = function.Substring (dot + 1);
-				} else {
-					methodName = function.Substring (dot + 1, bracket - (dot + 1));
-				}
-
-				// FIXME: need a way of querying all types so we can substring match typeName (e.g. user may have typed "Console" instead of "System.Console")
-				foreach (var type in vm.GetTypes (typeName, false)) {
-					ProcessType (type);
-
-					foreach (var method in type.GetMethodsByNameFlags (methodName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static, false)) {
-						if (!CheckMethodParams (method, paramTypes))
-							continue;
-
-						yield return method;
+				var queriedOutermost = new HashSet<string> (StringComparer.Ordinal);
+				for (int i = 0; i < parsed.TypeNameCandidates.Count; i++) {
+					string candidate = parsed.TypeNameCandidates[i];
+					var directMatches = SafeGetTypesByName (candidate);
+					if (directMatches.Count > 0) {
+						foreach (var t in directMatches)
+							candidateTypes.Add (t);
+					} else if (candidate.IndexOf ('+') >= 0) {
+						string outermost = FunctionBreakpointNameResolver.GetOutermostTypeName (candidate);
+						if (!string.IsNullOrEmpty (outermost) && queriedOutermost.Add (outermost)) {
+							var outerTypes = SafeGetTypesByName (outermost);
+							if (outerTypes.Count > 0) {
+								foreach (var expanded in ExpandWithNestedTypes (outerTypes)) {
+									if (parsed.MatchesTypeName (expanded.FullName))
+										candidateTypes.Add (expanded);
+								}
+							}
+						}
 					}
 				}
 			}
 
-			yield break;
+			// Also include already-cached loaded types matching the parsed type specification (e.g., short or nested types).
+			lock (typeCacheLock) {
+				foreach (var pair in types) {
+					if (parsed.MatchesTypeName (pair.Key)) {
+						foreach (var cached in pair.Value)
+							candidateTypes.Add (cached);
+					}
+				}
+			}
+
+			foreach (var type in candidateTypes) {
+				ProcessType (type);
+				foreach (var method in FindMatchingMethodsInType (type, parsed.MethodName, paramTypes))
+					matchedMethods.Add (method);
+			}
+
+			return matchedMethods;
+		}
+
+		List<MethodMirror> FindMatchingMethodsInType (TypeMirror type, string methodName, string[] paramTypes)
+		{
+			var result = new List<MethodMirror> ();
+			MethodMirror[] methods;
+			try {
+				methods = type.GetMethodsByNameFlags (
+					methodName,
+					BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static,
+					false);
+			} catch (VMDisconnectedException) {
+				return result;
+			} catch (ObjectCollectedException) {
+				return result;
+			} catch (CommandException ex) {
+				if (ex.ErrorCode == ErrorCode.ERR_UNLOADED)
+					return result;
+				throw;
+			}
+
+			if (methods == null)
+				return result;
+
+			foreach (var method in methods) {
+				if (CheckMethodParams (method, paramTypes))
+					result.Add (method);
+			}
+			return result;
+		}
+
+		IList<TypeMirror> SafeGetTypesByName (string typeName)
+		{
+			try {
+				return vm.GetTypes (typeName, false);
+			} catch (VMDisconnectedException) {
+				return Array.Empty<TypeMirror> ();
+			} catch (ObjectCollectedException) {
+				return Array.Empty<TypeMirror> ();
+			} catch (CommandException ex) {
+				if (ex.ErrorCode == ErrorCode.ERR_UNLOADED)
+					return Array.Empty<TypeMirror> ();
+				throw;
+			}
+		}
+
+		List<TypeMirror> ExpandWithNestedTypes (IEnumerable<TypeMirror> seedTypes)
+		{
+			var expanded = new List<TypeMirror> ();
+			if (HasExited)
+				return expanded;
+
+			var visited = new HashSet<TypeMirror> ();
+			var queue = new Queue<TypeMirror> ();
+
+			foreach (var seed in seedTypes) {
+				if (seed != null && visited.Add (seed))
+					queue.Enqueue (seed);
+			}
+
+			while (queue.Count > 0 && !HasExited) {
+				var current = queue.Dequeue ();
+				expanded.Add (current);
+
+				TypeMirror[] nested;
+				bool cached;
+				lock (typeCacheLock) {
+					cached = nestedTypesCache.TryGetValue (current, out nested);
+				}
+
+				if (!cached) {
+					AssemblyMirror ownerAssembly = null;
+					try {
+						ownerAssembly = current.Assembly;
+						if (IsAssemblyUnloaded (ownerAssembly))
+							continue;
+						nested = current.GetNestedTypes () ?? Array.Empty<TypeMirror> ();
+					} catch (VMDisconnectedException) {
+						break;
+					} catch (ObjectCollectedException) {
+						nested = Array.Empty<TypeMirror> ();
+					} catch (CommandException ex) {
+						if (ex.ErrorCode == ErrorCode.ERR_UNLOADED)
+							nested = Array.Empty<TypeMirror> ();
+						else
+							throw;
+					}
+
+					lock (typeCacheLock) {
+						if (ownerAssembly == null || !unloadedAssemblies.Contains (ownerAssembly)) {
+							nestedTypesCache[current] = nested;
+							if (ownerAssembly != null)
+								nestedTypesOwnerAssembly[current] = ownerAssembly;
+						}
+					}
+				}
+
+				if (nested == null)
+					continue;
+
+				for (int i = 0; i < nested.Length; i++) {
+					var nestedType = nested[i];
+					if (nestedType != null && visited.Add (nestedType))
+						queue.Enqueue (nestedType);
+				}
+			}
+
+			return expanded;
 		}
 
 		IList<Location> FindLocationsByFile (string file, int line, int column, out bool genericTypeOrMethod, out bool insideLoadedRange)
@@ -1947,20 +2387,24 @@ namespace Mono.Debugging.Soft
 
 			AddFileToSourceMapping (filename);
 
-			lock (source_to_type) {
+			TypeMirror[] mirrorsSnapshot = null;
+			lock (typeCacheLock) {
 				// Try already loaded types in the current source file
-				if (source_to_type.TryGetValue (filename, out var mirrors)) {
-					foreach (var type in mirrors) {
-						var location = FindLocationByType (type, file, line, column, out var genericMethod, out var insideRange);
-						if (insideRange)
-							insideLoadedRange = true;
+				if (source_to_type.TryGetValue (filename, out var mirrors))
+					mirrorsSnapshot = mirrors.ToArray ();
+			}
 
-						if (location != null) {
-							if (genericMethod || type.IsGenericType)
-								genericTypeOrMethod = true;
+			if (mirrorsSnapshot != null) {
+				foreach (var type in mirrorsSnapshot) {
+					var location = FindLocationByType (type, file, line, column, out var genericMethod, out var insideRange);
+					if (insideRange)
+						insideLoadedRange = true;
 
-							locations.Add (location);
-						}
+					if (location != null) {
+						if (genericMethod || type.IsGenericType)
+							genericTypeOrMethod = true;
+
+						locations.Add (location);
 					}
 				}
 			}
@@ -1970,6 +2414,9 @@ namespace Mono.Debugging.Soft
 
 		private void AddFileToSourceMapping (string filename)
 		{
+			if (HasExited || vm == null)
+				return;
+
 			//
 			// Fetch types matching the source file from the debuggee, and add them
 			// to the source file->type mapping tables.
@@ -1991,7 +2438,10 @@ namespace Mono.Debugging.Soft
 					}
 				}
 
-				foreach (TypeMirror t in typesInFile)
+				if (typesInFile.Count == 0)
+					return;
+
+				foreach (TypeMirror t in ExpandWithNestedTypes (typesInFile))
 					ProcessType (t);
 			}
 		}
@@ -2338,13 +2788,20 @@ namespace Mono.Debugging.Soft
 			return false;
 		}
 
+		bool TryGetBreakInfo (EventRequest request, out BreakInfo binfo)
+		{
+			lock (breakpointsLock) {
+				return breakpoints.TryGetValue (request, out binfo);
+			}
+		}
+
 		bool ShouldIgnore (ExceptionEvent ev)
 		{
 			BreakInfo binfo;
-			if (!breakpoints.TryGetValue (ev.Request, out binfo))
+			if (!TryGetBreakInfo (ev.Request, out binfo))
 				return false;
 
-			var cp = binfo.BreakEvent as Catchpoint;
+			var cp = binfo.EffectiveBreakEvent as Catchpoint;
 			if (cp == null)
 				return false;
 
@@ -2401,8 +2858,8 @@ namespace Mono.Debugging.Soft
 					activeExceptionsByThread.Remove (es[0].Thread.ThreadId);
 
 					// Get the breakEvent so that we can check if we should ignore it later
-					if (breakpoints.TryGetValue (ev.Request, out binfo))
-						breakEvent = binfo.BreakEvent;
+					if (TryGetBreakInfo (ev.Request, out binfo))
+						breakEvent = binfo.EffectiveBreakEvent;
 				}
 			} else {
 				//always need to evaluate all breakpoints, some might be tracepoints or conditional bps with counters
@@ -2428,19 +2885,20 @@ namespace Mono.Debugging.Soft
 						}
 						if (targetedStepResult == TargetedStepEventResult.WrongThread)
 							continue;
-						var hasBreakInfo = breakpoints.TryGetValue (be.Request, out binfo);
+						var hasBreakInfo = TryGetBreakInfo (be.Request, out binfo);
 
 						if (!HandleBreakpoint (e.Thread, be.Request)) {
 							etype = TargetEventType.TargetHitBreakpoint;
 							autoStepInto = false;
 							resume = false;
 							if (hasBreakInfo)
-								breakEvent = binfo.BreakEvent;
+								breakEvent = binfo.EffectiveBreakEvent;
 						}
 
 						if (hasBreakInfo) {
 							if (currentStepRequest != null &&
 							    currentStepRequest.Depth != StepDepth.Out &&
+							    binfo.Location != null &&
 							    binfo.Location.ILOffset == currentAddress &&
 							    e.Thread.Id == currentStepRequest.Thread.Id &&
 								currentStackDepth == e.Thread.GetFrames ().Length)
@@ -2586,10 +3044,12 @@ namespace Mono.Debugging.Soft
 		void RegisterAssembly (AssemblyMirror asm)
 		{
 			var domain = vm.Version.AtLeast (2, 45) ? asm.Domain : asm.GetAssemblyObject ().Domain;
-			if (domainAssembliesToUnload.TryGetValue (domain, out var asmList)) {
-				asmList.Add (asm);
-			} else {
-				domainAssembliesToUnload.Add (domain, new HashSet<AssemblyMirror> (new [] { asm }));
+			lock (typeCacheLock) {
+				if (domainAssembliesToUnload.TryGetValue (domain, out var asmList)) {
+					asmList.Add (asm);
+				} else {
+					domainAssembliesToUnload.Add (domain, new HashSet<AssemblyMirror> (new [] { asm }));
+				}
 			}
 		}
 
@@ -2598,8 +3058,15 @@ namespace Mono.Debugging.Soft
 			var domain = events [0].Domain;
 			if (events.Length > 1 && events.Any (a => a.Domain != domain))
 				throw new InvalidOperationException ("Simultaneous DomainUnloadEvents for multiple domains");
-			if (domainAssembliesToUnload.TryGetValue (domain, out var asmList)) {
-				foreach (var asm in asmList) {
+			AssemblyMirror[] assembliesToUnload = null;
+			lock (typeCacheLock) {
+				if (domainAssembliesToUnload.TryGetValue (domain, out var asmList)) {
+					assembliesToUnload = asmList.ToArray ();
+					domainAssembliesToUnload.Remove (domain);
+				}
+			}
+			if (assembliesToUnload != null) {
+				foreach (var asm in assembliesToUnload) {
 					HandleAssemblyUnloadEvents (asm);
 				}
 			}
@@ -2607,47 +3074,123 @@ namespace Mono.Debugging.Soft
 
 		void HandleAssemblyUnloadEvents (AssemblyMirror asm)
 		{
+			lock (typeCacheLock) {
+				unloadedAssemblies.Add (asm);
+			}
+
 			OnAssemblyUnloaded ();
 			assemblyFilters?.Remove (asm);
 
-			// Mark affected breakpoints as pending again
-			var affectedBreakpoints = new List<KeyValuePair<EventRequest, BreakInfo>> (breakpoints.Where (x => x.Value.Requests.TryGetValue (x.Key, out var a) && a == asm));
-			foreach (var breakpoint in affectedBreakpoints) {
-				var affectedRequests = breakpoint.Value.Requests.Where (r => r.Value == asm).ToArray ();
-				foreach (var item in affectedRequests) {
-					breakpoint.Value.Requests.Remove (item.Key);
-					breakpoints.Remove (breakpoint.Key);
-				}
-				if (!breakpoint.Value.Requests.Any ()) {
-					string file = breakpoint.Value.Location.SourceFile;
-					int line = breakpoint.Value.Location.LineNumber;
-					OnDebuggerOutput (false, string.Format ("Re-pending breakpoint at {0}:{1}\n", file, line));
-					breakpoint.Value.SetStatus (BreakEventStatus.NotBound, "Assembly unloaded");
-				}
+			// Mark affected breakpoints as pending only when all active bindings are gone.
+			List<BreakInfo> candidateBreakInfos;
+			lock (breakpointsLock) {
+				candidateBreakInfos = breakpoints.Values.Distinct ().ToList ();
 			}
 
-			// Remove affected types from the loaded types list
-			var affectedTypes = types.SelectMany (l => l.Value).Where (t => t.Assembly == asm).ToArray ();
+			var removedRequests = new List<EventRequest> ();
+			foreach (var bi in candidateBreakInfos) {
+				bool becameUnbound = false;
+				Location previousLocation = null;
+				lock (bi.SyncRoot) {
+					var affectedRequests = bi.Requests.Where (r => r.Value == asm).Select (r => r.Key).ToArray ();
+					if (affectedRequests.Length == 0)
+						continue;
 
-			foreach (var tm in affectedTypes) {
-				List<TypeMirror> typesList;
-				if (tm.IsNested) {
-					if (aliases.TryGetValue (NestedTypeNameToAlias (tm.FullName), out typesList)) {
-						typesList.Remove (tm);
-						if (typesList.Count == 0)
-							aliases.Remove (NestedTypeNameToAlias (tm.FullName));
+					foreach (var req in affectedRequests) {
+						bi.Requests.Remove (req);
+						if (bi.RequestLocationKeys.TryGetValue (req, out var locationKey)) {
+							bi.RequestLocationKeys.Remove (req);
+							bi.BoundLocations.Remove (locationKey);
+						}
+						removedRequests.Add (req);
+					}
+
+					if (bi.BoundCatchpointTypes.Count > 0) {
+						var staleCatchpoints = bi.BoundCatchpointTypes
+							.Where (pair => pair.Value == asm)
+							.Select (pair => pair.Key)
+							.ToArray ();
+						foreach (var staleType in staleCatchpoints)
+							bi.BoundCatchpointTypes.Remove (staleType);
+					}
+
+					if (bi.Requests.Count == 0 && !bi.Removed) {
+						becameUnbound = true;
+						previousLocation = bi.Location;
+						bi.Location = null;
 					}
 				}
-				if (types.TryGetValue (tm.FullName, out typesList)) {
-					typesList.Remove (tm);
-					if (typesList.Count == 0)
-						types.Remove (tm.FullName);
+
+				if (becameUnbound) {
+					string targetDescription;
+					if (previousLocation != null) {
+						targetDescription = string.Format ("{0}:{1}", previousLocation.SourceFile, previousLocation.LineNumber);
+					} else if (bi.ParsedFunction != null) {
+						targetDescription = bi.ParsedFunction.RawFunctionName;
+					} else if (!string.IsNullOrEmpty (bi.FileName)) {
+						targetDescription = bi.FileName;
+					} else {
+						targetDescription = bi.TypeName ?? "<unknown>";
+					}
+					OnDebuggerOutput (false, string.Format ("Re-pending breakpoint at {0}\n", targetDescription));
+					bi.SetStatus (BreakEventStatus.NotBound, "Assembly unloaded");
 				}
 			}
 
-			lock (source_to_type) {
-				foreach (var pair in source_to_type)
-					pair.Value.RemoveAll (m => m.Assembly == asm);
+			if (removedRequests.Count > 0) {
+				lock (breakpointsLock) {
+					foreach (var req in removedRequests)
+						breakpoints.Remove (req);
+				}
+				RemoveQueuedBreakEvents (removedRequests);
+			}
+
+			// Remove affected types and derived caches using pre-cached metadata (no VM RPC inside lock).
+			lock (typeCacheLock) {
+				var affectedRecords = typeRecords.Values.Where (r => r.Assembly == asm).ToArray ();
+				var affectedSet = new HashSet<TypeMirror> ();
+
+				foreach (var record in affectedRecords) {
+					var tm = record.Type;
+					affectedSet.Add (tm);
+					List<TypeMirror> typesList;
+					if (record.IsNested && record.NestedAlias != null) {
+						if (aliases.TryGetValue (record.NestedAlias, out typesList)) {
+							typesList.Remove (tm);
+							if (typesList.Count == 0)
+								aliases.Remove (record.NestedAlias);
+						}
+					}
+					if (types.TryGetValue (record.FullName, out typesList)) {
+						typesList.Remove (tm);
+						if (typesList.Count == 0)
+							types.Remove (record.FullName);
+					}
+					if (record.SourceFiles != null) {
+						foreach (var src in record.SourceFiles) {
+							if (source_to_type.TryGetValue (src, out var sourceTypes))
+								sourceTypes.Remove (tm);
+						}
+					}
+					type_to_source.Remove (tm);
+					typeRecords.Remove (tm);
+					nestedTypesCache.Remove (tm);
+					nestedTypesOwnerAssembly.Remove (tm);
+				}
+
+				var staleNestedKeys = nestedTypesOwnerAssembly
+					.Where (pair => pair.Value == asm)
+					.Select (pair => pair.Key)
+					.ToArray ();
+				foreach (var staleKey in staleNestedKeys) {
+					nestedTypesCache.Remove (staleKey);
+					nestedTypesOwnerAssembly.Remove (staleKey);
+				}
+
+				if (affectedSet.Count > 0) {
+					foreach (var pair in source_to_type)
+						pair.Value.RemoveAll (m => affectedSet.Contains (m));
+				}
 			}
 
 			if (outputOptions.ModuleUnoaded)
@@ -2683,13 +3226,16 @@ namespace Mono.Debugging.Soft
 
 		void HandleTypeLoadEvents (TypeLoadEvent[] events)
 		{
+			if (HasExited)
+				return;
+
 			var type = events [0].Type;
 			if (events.Length > 1 && events.Any (a => a.Type != type))
 				throw new InvalidOperationException ("Simultaneous TypeLoadEvents for multiple types");
 
-			List<TypeMirror> typesList;
-			if (!(types.TryGetValue (type.FullName, out typesList) && typesList.Contains (type)))
-				ResolveBreakpoints (type);
+			// Always attempt breakpoint resolution even if the type was already pre-registered via ProcessType.
+			// Duplicate breakpoint registration is prevented per BreakInfo/(MethodMirror, ILOffset).
+			ResolveBreakpoints (type);
 		}
 
 		void HandleThreadStartEvents (ThreadStartEvent[] events)
@@ -2784,7 +3330,7 @@ namespace Mono.Debugging.Soft
 			}
 		}
 
-		void RemoveQueuedBreakEvents (Dictionary<EventRequest, AssemblyMirror> requests)
+		void RemoveQueuedBreakEvents (IReadOnlyCollection<EventRequest> requests)
 		{
 			int resume = 0;
 
@@ -2795,7 +3341,7 @@ namespace Mono.Debugging.Soft
 					List<Event> q = node.Value;
 
 					for (int i = 0; i < q.Count; i++) {
-						foreach (var request in requests.Keys) {
+						foreach (var request in requests) {
 							if (q[i].Request == request) {
 								q.RemoveAt (i--);
 								break;
@@ -2870,12 +3416,15 @@ namespace Mono.Debugging.Soft
 		bool HandleBreakpoint (ThreadMirror thread, EventRequest er)
 		{
 			BreakInfo binfo;
-			if (!breakpoints.TryGetValue (er, out binfo))
+			if (!TryGetBreakInfo (er, out binfo))
 				return false;
 
-			var bp = binfo.BreakEvent;
+			var bp = binfo.EffectiveBreakEvent;
 			if (bp == null)
 				return false;
+
+			if (binfo.IsRemovedOrDisabled || !bp.Enabled)
+				return true;
 
 			binfo.IncrementHitCount ();
 			if (!binfo.HitCountReached)
@@ -3198,60 +3747,110 @@ namespace Mono.Debugging.Soft
 
 		void ProcessType (TypeMirror t)
 		{
-			string typeName = t.FullName;
-
-			List<TypeMirror> typesList;
-			if (types.TryGetValue (typeName, out typesList) && typesList.Contains (t))
+			if (HasExited)
 				return;
 
-			RegisterAssembly (t.Assembly);
+			string typeName = t.FullName;
 
-			if (t.IsNested) {
-				var alias = NestedTypeNameToAlias (typeName);
-				List<TypeMirror> aliasesList;
-				if (aliases.TryGetValue (alias, out aliasesList)) {
-					aliasesList.Add (t);
-				} else {
-					aliases [alias] = new List<TypeMirror> (new [] { t });
-				}
+			lock (typeCacheLock) {
+				if (typeRecords.ContainsKey (t))
+					return;
 			}
-			types [typeName] = typesList ?? new List<TypeMirror> ();
-			types [typeName].Add (t);
 
-			//get the source file paths
+			AssemblyMirror assembly;
+			try {
+				assembly = t.Assembly;
+			} catch (VMDisconnectedException) {
+				return;
+			} catch (ObjectCollectedException) {
+				return;
+			} catch (CommandException ex) {
+				if (ex.ErrorCode == ErrorCode.ERR_UNLOADED)
+					return;
+				throw;
+			}
+
+			if (IsAssemblyUnloaded (assembly))
+				return;
+
+			RegisterAssembly (assembly);
+
+			//get the source file paths outside lock to avoid holding locks across VM RPCs
 			//full paths, from GetSourceFiles (true), are only supported by sdb protocol 2.2 and later
 			string[] sourceFiles;
-			if (vm.Version.AtLeast (2, 2)) {
-				sourceFiles = t.GetSourceFiles ().Select ((fullPath) => Path.GetFileName (fullPath)).ToArray ();
-			} else {
-				sourceFiles = t.GetSourceFiles ();
+			try {
+				if (vm.Version.AtLeast (2, 2)) {
+					sourceFiles = t.GetSourceFiles ().Select ((fullPath) => Path.GetFileName (fullPath)).ToArray ();
+				} else {
+					sourceFiles = t.GetSourceFiles ();
 
-				//HACK: if mdb paths are windows paths but the sdb agent is on unix, it won't map paths to filenames correctly
-				if (IsWindows) {
-					for (int i = 0; i < sourceFiles.Length; i++) {
-						string s = sourceFiles[i];
-						if (s != null && !s.StartsWith ("/", StringComparison.Ordinal))
-							sourceFiles[i] = Path.GetFileName (s);
+					//HACK: if mdb paths are windows paths but the sdb agent is on unix, it won't map paths to filenames correctly
+					if (IsWindows) {
+						for (int i = 0; i < sourceFiles.Length; i++) {
+							string s = sourceFiles[i];
+							if (s != null && !s.StartsWith ("/", StringComparison.Ordinal))
+								sourceFiles[i] = Path.GetFileName (s);
+						}
 					}
 				}
+			} catch (VMDisconnectedException) {
+				return;
+			} catch (ObjectCollectedException) {
+				return;
+			} catch (CommandException ex) {
+				if (ex.ErrorCode == ErrorCode.ERR_UNLOADED)
+					return;
+				throw;
 			}
 
 			for (int n = 0; n < sourceFiles.Length; n++)
 				sourceFiles[n] = NormalizePath (sourceFiles[n]);
 
-			foreach (string s in sourceFiles) {
-				lock (source_to_type) {
-					if (source_to_type.TryGetValue (s, out typesList)) {
-						typesList.Add (t);
+			bool isNested = t.IsNested;
+			string alias = isNested ? NestedTypeNameToAlias (typeName) : null;
+			var record = new CachedTypeRecord {
+				Type = t,
+				Assembly = assembly,
+				FullName = typeName,
+				IsNested = isNested,
+				NestedAlias = alias,
+				SourceFiles = sourceFiles
+			};
+
+			lock (typeCacheLock) {
+				if (unloadedAssemblies.Contains (assembly) || typeRecords.ContainsKey (t))
+					return;
+
+				if (isNested) {
+					if (aliases.TryGetValue (alias, out var aliasesList)) {
+						if (!aliasesList.Contains (t))
+							aliasesList.Add (t);
 					} else {
-						typesList = new List<TypeMirror> ();
-						typesList.Add (t);
-						source_to_type[s] = typesList;
+						aliases [alias] = new List<TypeMirror> (new [] { t });
 					}
 				}
-			}
 
-			type_to_source [t] = sourceFiles;
+				if (!types.TryGetValue (typeName, out var typesList)) {
+					typesList = new List<TypeMirror> ();
+					types [typeName] = typesList;
+				}
+				if (!typesList.Contains (t))
+					typesList.Add (t);
+
+				foreach (string s in sourceFiles) {
+					if (source_to_type.TryGetValue (s, out var sourceTypes)) {
+						if (!sourceTypes.Contains (t))
+							sourceTypes.Add (t);
+					} else {
+						sourceTypes = new List<TypeMirror> ();
+						sourceTypes.Add (t);
+						source_to_type[s] = sourceTypes;
+					}
+				}
+
+				type_to_source [t] = sourceFiles;
+				typeRecords [t] = record;
+			}
 		}
 
 		static string[] GetParamTypes (MethodMirror method)
@@ -3311,61 +3910,96 @@ namespace Mono.Debugging.Soft
 
 		void ResolveBreakpoints (TypeMirror type)
 		{
-			Location loc;
+			if (HasExited)
+				return;
 
-			ProcessType (type);
+			var expandedTypes = ExpandWithNestedTypes (new[] { type });
+			if (HasExited)
+				return;
+			foreach (var expandedType in expandedTypes)
+				ProcessType (expandedType);
+			if (HasExited)
+				return;
 
-			// First, resolve FunctionBreakpoints
-			BreakInfo [] tempPendingBes;
+			// Snapshot all pending break events once under lock
+			BreakInfo[] tempPendingBes;
 			lock (pending_bes) {
-				tempPendingBes = pending_bes.Where (b => b.BreakEvent is FunctionBreakpoint).ToArray ();
+				tempPendingBes = pending_bes.ToArray ();
 			}
+
+			// First, resolve FunctionBreakpoints against all newly loaded/expanded types (multi-location binding)
 			foreach (var bi in tempPendingBes) {
-				if (CheckTypeName (type, bi.TypeName)) {
-					var bp = (FunctionBreakpoint)bi.BreakEvent;
-					foreach (var method in FindMethodsByName (bp.FunctionName, bp.ParamTypes)) {
+				if (!(bi.EffectiveBreakEvent is FunctionBreakpoint bp))
+					continue;
+
+				var parsed = bi.ParsedFunction;
+				if (parsed == null) {
+					if (!FunctionBreakpointNameResolver.TryParse (bp.FunctionName, out parsed))
+						continue;
+					bi.ParsedFunction = parsed;
+				}
+
+				var effectiveParamTypes = bp.ParamTypes ?? parsed.InlineParamTypes;
+				foreach (var candidateType in expandedTypes) {
+					if (!parsed.MatchesTypeName (candidateType.FullName))
+						continue;
+
+					foreach (var method in FindMatchingMethodsInType (candidateType, parsed.MethodName, effectiveParamTypes))
 						ResolveFunctionBreakpoint (bi, bp, method);
-					}
 				}
 			}
 
-			// Now resolve normal Breakpoints
-			foreach (string s in type_to_source [type]) {
-				lock (pending_bes) {
-					tempPendingBes = pending_bes.Where (b => (b.BreakEvent is Breakpoint) && !(b.BreakEvent is FunctionBreakpoint)).ToArray ();
+			// Now resolve normal Source and Instruction Breakpoints across loaded type and its nested types
+			foreach (var resolvedType in expandedTypes) {
+				string[] sourceFiles;
+				lock (typeCacheLock) {
+					if (!type_to_source.TryGetValue (resolvedType, out sourceFiles) || sourceFiles == null || sourceFiles.Length == 0)
+						continue;
 				}
-				foreach (var bi in tempPendingBes) {
-					var bp = (Breakpoint) bi.BreakEvent;
-					if (PathComparer.Compare (Path.GetFileName (bp.FileName), s) == 0) {
-						bool insideLoadedRange;
-						bool genericMethod;
 
-						if (bi.BreakEvent is InstructionBreakpoint) {
-							loc = FindLocationByILOffset ((InstructionBreakpoint)bi.BreakEvent, bp.FileName, out genericMethod, out insideLoadedRange);
-						} else {
-							loc = FindLocationByType (type, bp.FileName, bp.Line, bp.Column, out genericMethod, out insideLoadedRange);
+				foreach (var bi in tempPendingBes) {
+					var effective = bi.EffectiveBreakEvent;
+					if (!(effective is Breakpoint bp) || effective is FunctionBreakpoint)
+						continue;
+
+					string bpFileName = Path.GetFileName (bp.FileName);
+					bool fileMatches = false;
+					for (int i = 0; i < sourceFiles.Length; i++) {
+						if (PathComparer.Compare (bpFileName, sourceFiles[i]) == 0) {
+							fileMatches = true;
+							break;
 						}
-						if (loc != null) {
-							OnDebuggerOutput (false, string.Format ("Resolved pending breakpoint at '{0}:{1},{2}' to {3} [0x{4:x5}].\n",
-							                                        s, bp.Line, bp.Column, GetPrettyMethodName (loc.Method), loc.ILOffset));
-							ResolvePendingBreakpoint (bi, loc);
-						} else {
-							if (insideLoadedRange) {
-								bi.SetStatus (BreakEventStatus.Invalid, null);
-							}
-						}
+					}
+
+					if (!fileMatches)
+						continue;
+
+					bool insideLoadedRange;
+					bool genericMethod;
+					Location loc;
+
+					if (bp is InstructionBreakpoint instruction) {
+						loc = FindLocationByILOffset (instruction, bp.FileName, out genericMethod, out insideLoadedRange);
+					} else {
+						loc = FindLocationByType (resolvedType, bp.FileName, bp.Line, bp.Column, out genericMethod, out insideLoadedRange);
+					}
+
+					if (loc != null) {
+						OnDebuggerOutput (false, string.Format ("Resolved pending breakpoint at '{0}:{1},{2}' to {3} [0x{4:x5}].\n",
+						                                        bpFileName, bp.Line, bp.Column, GetPrettyMethodName (loc.Method), loc.ILOffset));
+						ResolvePendingBreakpoint (bi, loc);
+					} else if (insideLoadedRange && !bi.HasActiveRequests && bi.Status != BreakEventStatus.Bound) {
+						bi.SetStatus (BreakEventStatus.Invalid, null);
 					}
 				}
 			}
 
 			// Thirdly, resolve pending catchpoints
-			lock (pending_bes) {
-				tempPendingBes = pending_bes.Where (b => b.BreakEvent is Catchpoint).ToArray ();
-			}
-			foreach (var bi in tempPendingBes) {
-				var cp = (Catchpoint) bi.BreakEvent;
-				if (cp.ExceptionName == type.FullName) {
-					ResolvePendingCatchpoint (bi, type);
+			foreach (var resolvedType in expandedTypes) {
+				foreach (var bi in tempPendingBes) {
+					if (bi.EffectiveBreakEvent is Catchpoint cp && cp.ExceptionName == resolvedType.FullName) {
+						ResolvePendingCatchpoint (bi, resolvedType);
+					}
 				}
 			}
 		}
@@ -3373,18 +4007,27 @@ namespace Mono.Debugging.Soft
 		bool ResolveFunctionBreakpoint (BreakInfo bi, FunctionBreakpoint bp, MethodMirror method)
 		{
 			var loc = method.Locations.FirstOrDefault ();
-			string paramList = "(" + string.Join (", ", bp.ParamTypes ?? GetParamTypes (method)) + ")";
+			var effectiveParams = bp.ParamTypes ?? bi.ParsedFunction?.InlineParamTypes;
+			string paramList = "(" + string.Join (", ", effectiveParams ?? GetParamTypes (method)) + ")";
+			bool inserted;
 			if (loc != null) {
 				bi.Location = loc;
-				InsertBreakpoint (bp, bi);
-				OnDebuggerOutput (false, string.Format ("Resolved pending breakpoint for '{0}{1}' to {2}:{3} [0x{4:x5}].\n",
-														bp.FunctionName, paramList, loc.SourceFile, loc.LineNumber, loc.ILOffset));
+				inserted = InsertBreakpoint (bp, bi);
+				if (inserted) {
+					OnDebuggerOutput (false, string.Format ("Resolved pending breakpoint for '{0}{1}' to {2}:{3} [0x{4:x5}].\n",
+															bp.FunctionName, paramList, loc.SourceFile, loc.LineNumber, loc.ILOffset));
+				}
 			} else {
-				InsertBreakpoint (bp, bi, method, 0);
-				OnDebuggerOutput (false, string.Format ("Resolved pending breakpoint for '{0}{1}' to [0x0](no debug symbols).\n",
-														bp.FunctionName, paramList));
+				inserted = InsertBreakpoint (bp, bi, method, 0);
+				if (inserted) {
+					OnDebuggerOutput (false, string.Format ("Resolved pending breakpoint for '{0}{1}' to [0x0](no debug symbols).\n",
+															bp.FunctionName, paramList));
+				}
 			}
-			bi.SetStatus (BreakEventStatus.Bound, null);
+
+			if (inserted || bi.HasActiveRequests)
+				bi.SetStatus (BreakEventStatus.Bound, null);
+
 			// Note: if the type or method is generic, there may be more instances so don't assume we are done resolving the breakpoint
 			return bp.ParamTypes != null && !method.DeclaringType.IsGenericType && !IsGenericMethod (method);
 		}
@@ -3539,18 +4182,17 @@ namespace Mono.Debugging.Soft
 
 		Location FindLocationByType (TypeMirror type, string file, int line, int column, out bool genericMethod, out bool insideTypeRange)
 		{
-			var methodInsideTypeRange = false;
 			Location target = null;
 
 			insideTypeRange = false;
 			genericMethod = false;
 
 			foreach (var method in type.GetMethods ()) {
-				Location location = null;
+				var methodInsideTypeRange = false;
+				var location = FindLocationByMethod (method, file, line, column, ref methodInsideTypeRange);
+				insideTypeRange |= methodInsideTypeRange;
 
-				if ((location = FindLocationByMethod (method, file, line, column, ref methodInsideTypeRange)) != null) {
-					insideTypeRange |= methodInsideTypeRange;//If any method returns true return true
-
+				if (location != null) {
 					if (target != null) {
 						// Use the location with the lowest ILOffset
 						if (location.ILOffset < target.ILOffset) {
@@ -3569,15 +4211,23 @@ namespace Mono.Debugging.Soft
 
 		void ResolvePendingBreakpoint (BreakInfo bi, Location l)
 		{
+			var bp = bi.EffectiveBreakEvent as Breakpoint;
+			if (bp == null)
+				return;
+
 			bi.Location = l;
-			InsertBreakpoint ((Breakpoint) bi.BreakEvent, bi);
-			bi.SetStatus (BreakEventStatus.Bound, null);
+			if (InsertBreakpoint (bp, bi) || bi.HasActiveRequests)
+				bi.SetStatus (BreakEventStatus.Bound, null);
 		}
 
 		void ResolvePendingCatchpoint (BreakInfo bi, TypeMirror type)
 		{
-			InsertCatchpoint ((Catchpoint) bi.BreakEvent, bi, type);
-			bi.SetStatus (BreakEventStatus.Bound, null);
+			var cp = bi.EffectiveBreakEvent as Catchpoint;
+			if (cp == null)
+				return;
+
+			if (InsertCatchpoint (cp, bi, type) || bi.HasActiveRequests)
+				bi.SetStatus (BreakEventStatus.Bound, null);
 		}
 
 		bool UpdateAssemblyFilters (AssemblyMirror asm)
@@ -3666,10 +4316,12 @@ namespace Mono.Debugging.Soft
 
 		protected override AssemblyLine[] OnDisassembleFile (string file)
 		{
-			List<TypeMirror> mirrors;
-
-			if (!source_to_type.TryGetValue (file, out mirrors))
-				return new AssemblyLine [0];
+			TypeMirror[] mirrors;
+			lock (typeCacheLock) {
+				if (!source_to_type.TryGetValue (file, out var list) || list.Count == 0)
+					return new AssemblyLine [0];
+				mirrors = list.ToArray ();
+			}
 
 			var lines = new List<AssemblyLine> ();
 			foreach (var type in mirrors) {
@@ -3892,13 +4544,68 @@ namespace Mono.Debugging.Soft
 		}
 	}
 
+	readonly struct BoundLocationKey : IEquatable<BoundLocationKey>
+	{
+		public readonly MethodMirror Method;
+		public readonly int ILOffset;
+
+		public BoundLocationKey (MethodMirror method, int ilOffset)
+		{
+			Method = method;
+			ILOffset = ilOffset;
+		}
+
+		public bool Equals (BoundLocationKey other)
+		{
+			return ILOffset == other.ILOffset && Equals (Method, other.Method);
+		}
+
+		public override bool Equals (object obj)
+		{
+			return obj is BoundLocationKey other && Equals (other);
+		}
+
+		public override int GetHashCode ()
+		{
+			unchecked {
+				return ((Method != null ? Method.GetHashCode () : 0) * 397) ^ ILOffset;
+			}
+		}
+	}
+
 	class BreakInfo: BreakEventInfo
 	{
+		public readonly object SyncRoot = new object ();
 		public Location Location;
 		public Dictionary<EventRequest, AssemblyMirror> Requests = new Dictionary<EventRequest, AssemblyMirror> ();
+		public Dictionary<EventRequest, BoundLocationKey> RequestLocationKeys = new Dictionary<EventRequest, BoundLocationKey> ();
+		public HashSet<BoundLocationKey> BoundLocations = new HashSet<BoundLocationKey> ();
+		public Dictionary<TypeMirror, AssemblyMirror> BoundCatchpointTypes = new Dictionary<TypeMirror, AssemblyMirror> ();
+		public BreakEvent RequestedBreakEvent;
+		public ParsedFunctionBreakpoint ParsedFunction;
+		public bool DesiredEnabled = true;
+		public bool Removed;
 		public string LastConditionValue;
 		public string FileName;
 		public string TypeName;
+
+		public BreakEvent EffectiveBreakEvent => BreakEvent ?? RequestedBreakEvent;
+
+		public bool IsRemovedOrDisabled {
+			get {
+				lock (SyncRoot) {
+					return Removed || !DesiredEnabled;
+				}
+			}
+		}
+
+		public bool HasActiveRequests {
+			get {
+				lock (SyncRoot) {
+					return Requests.Count > 0;
+				}
+			}
+		}
 	}
 
 	class DisconnectedException: DebuggerException

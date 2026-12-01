@@ -48,7 +48,7 @@ namespace UnityDebugger.Adapter.Tests.Dap
                     foreach (var verified in new[] { true, false, true })
                     {
                         backend.RaiseBreakpointChanged(new BackendBreakpointChangedEventArgs(
-                            new BackendBoundBreakpoint(1, verified, 786, verified ? null : "Symbols are not loaded.")));
+                            new BackendBoundBreakpoint(1, verified, 786, verified ? null : "Breakpoint is pending binding.")));
                         var changed = Assert.Single(DapTestProtocol.Events(recorder.Capture(), "breakpoint"));
                         var breakpoint = changed["body"]!["breakpoint"]!;
                         Assert.Equal(initial["id"]!.Value<long>(), breakpoint["id"]!.Value<long>());

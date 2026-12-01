@@ -89,7 +89,7 @@ namespace UnityDebugger.Adapter.Tests.Backend
                         4,
                         false,
                         11,
-                        "Symbols are not loaded."));
+                        "Breakpoint is pending binding."));
 
                 facade.RaiseBreakpointChanged(expected);
 
