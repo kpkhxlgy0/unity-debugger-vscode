@@ -42,8 +42,8 @@ namespace UnityDebugger.Adapter.Backend
         private int faultedOutcome =
             (int)ForceDisconnectOutcome.AlreadyDisconnected;
         private int inFlightUnityInvokes;
-        private bool detachCompleted;
-        private bool disposed;
+        private int detachCompleted;
+        private int disposed;
 
         public SoftDebuggerSessionFacade()
         {
@@ -173,6 +173,8 @@ namespace UnityDebugger.Adapter.Backend
         public bool IsFaulted =>
             Volatile.Read(ref faulted) != 0 || session.IsFaulted;
         public long CurrentExecutionEpoch => Volatile.Read(ref stopEpoch);
+        private bool IsDisposed => Volatile.Read(ref disposed) != 0;
+        private bool IsDetached => Volatile.Read(ref detachCompleted) != 0;
 
         public async Task ConnectAsync(
             IPAddress address,
@@ -236,9 +238,10 @@ namespace UnityDebugger.Adapter.Backend
 
         public void Detach()
         {
-            if (detachCompleted)
+            if (Interlocked.Exchange(ref detachCompleted, 1) != 0)
                 return;
-            detachCompleted = true;
+            session.Breakpoints.BreakEventStatusChanged -=
+                OnBreakEventStatusChanged;
             MarkExecutionTransition(
                 resetStepIntoTarget: true,
                 clearFrames: true);
@@ -942,7 +945,7 @@ namespace UnityDebugger.Adapter.Backend
                 breakpoints.Remove(backendBreakpointId);
                 breakpointIds.Remove(value);
             }
-            if (IsFaulted || disposed)
+            if (IsFaulted || IsDisposed)
                 return;
             session.Breakpoints.Remove(value);
         }
@@ -1043,9 +1046,10 @@ namespace UnityDebugger.Adapter.Backend
 
         public void Dispose()
         {
-            if (disposed)
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
                 return;
-            disposed = true;
+            session.Breakpoints.BreakEventStatusChanged -=
+                OnBreakEventStatusChanged;
             MarkExecutionTransition(
                 resetStepIntoTarget: true,
                 clearFrames: true);
@@ -1116,7 +1120,7 @@ namespace UnityDebugger.Adapter.Backend
             object? sender,
             BreakEventArgs arguments)
         {
-            if (IsFaulted)
+            if (IsFaulted || IsDisposed || IsDetached)
                 return;
             var value = arguments.BreakEvent;
             long id;
@@ -1183,7 +1187,7 @@ namespace UnityDebugger.Adapter.Backend
         {
             if (
                 IsFaulted ||
-                disposed ||
+                IsDisposed ||
                 context.Origin != ResumeOrigin.UserControl)
             {
                 return;
@@ -1306,8 +1310,8 @@ namespace UnityDebugger.Adapter.Backend
         }
 
         private bool CanInspectStackTrace() =>
-            !disposed &&
-            !detachCompleted &&
+            !IsDisposed &&
+            !IsDetached &&
             !IsFaulted &&
             session.IsConnected &&
             !session.HasExited &&
@@ -1726,7 +1730,7 @@ namespace UnityDebugger.Adapter.Backend
 
         private void ThrowIfDisposed()
         {
-            if (disposed)
+            if (IsDisposed)
             {
                 throw new ObjectDisposedException(
                     nameof(SoftDebuggerSessionFacade));

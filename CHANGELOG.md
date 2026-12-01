@@ -9,7 +9,8 @@
 - Bound debugger inspection and evaluation requests with a shared timeout
   budget and isolate stalled sessions by transitioning the backend to a faulted
   state, attempting a bounded force-disconnect, rejecting subsequent requests
-  immediately, and emitting a single `terminated` sequence after the response
+  immediately, suppressing late breakpoint status events after fault, detach,
+  or dispose, and emitting a single `terminated` sequence after the response
   and diagnostic notice.
 - Emit standard DAP `continued` events after execution-control resumes
   (`continue`, `next`, `stepIn`, `stepOut`), ordered after the control response

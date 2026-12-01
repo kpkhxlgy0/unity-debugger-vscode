@@ -879,6 +879,54 @@ namespace UnityDebugger.Adapter.Tests.Backend
             }
         }
 
+        [Fact]
+        public void Faulted_or_detached_facade_suppresses_late_breakpoint_status_events()
+        {
+            var onStatusChanged = typeof(SoftDebuggerSessionFacade).GetMethod(
+                "OnBreakEventStatusChanged",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var breakpointsField = typeof(SoftDebuggerSessionFacade).GetField(
+                "breakpoints",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var breakpointIdsField = typeof(SoftDebuggerSessionFacade).GetField(
+                "breakpointIds",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+            // Case 1: Faulted facade must suppress status events.
+            using (var faultedFacade = new SoftDebuggerSessionFacade())
+            {
+                var emitted = 0;
+                faultedFacade.BreakpointChanged += (_, __) =>
+                    Interlocked.Increment(ref emitted);
+                var bp = new Breakpoint("Fixture.cs", 12, 1);
+                ((Dictionary<long, BreakEvent>)breakpointsField.GetValue(faultedFacade)!).Add(1, bp);
+                ((Dictionary<BreakEvent, long>)breakpointIdsField.GetValue(faultedFacade)!).Add(bp, 1);
+
+                ForceMarkFacadeFaulted(faultedFacade);
+                onStatusChanged.Invoke(
+                    faultedFacade,
+                    new object?[] { null, new BreakEventArgs(bp) });
+                Assert.Equal(0, emitted);
+            }
+
+            // Case 2: Detached/disposed facade must suppress status events.
+            using (var detachedFacade = new SoftDebuggerSessionFacade())
+            {
+                var emitted = 0;
+                detachedFacade.BreakpointChanged += (_, __) =>
+                    Interlocked.Increment(ref emitted);
+                var bp = new Breakpoint("Fixture.cs", 20, 1);
+                ((Dictionary<long, BreakEvent>)breakpointsField.GetValue(detachedFacade)!).Add(1, bp);
+                ((Dictionary<BreakEvent, long>)breakpointIdsField.GetValue(detachedFacade)!).Add(bp, 1);
+
+                detachedFacade.Detach();
+                onStatusChanged.Invoke(
+                    detachedFacade,
+                    new object?[] { null, new BreakEventArgs(bp) });
+                Assert.Equal(0, emitted);
+            }
+        }
+
         private static void AssertFaultedNoIsolation(Action action)
         {
             var exception = Assert.Throws<BackendFaultedException>(action);

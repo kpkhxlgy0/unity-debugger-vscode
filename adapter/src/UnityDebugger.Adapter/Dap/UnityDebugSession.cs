@@ -1442,32 +1442,54 @@ namespace UnityDebugger.Adapter.Dap
             ManagedBreakpointChangedEventArgs arguments)
         {
             var item = arguments.Breakpoint;
-            InternalDebuggerLog.Write(
-                item.Verified
-                    ? "unity-debugger.breakpoint.dap.status.bound"
-                    : "unity-debugger.breakpoint.dap.status.pending");
             var source = ToBreakpointSource(item.SourcePath);
-            SendEvent(new Event(
-                "breakpoint",
-                new
+            lock (executionOrderLock)
+            {
+                if (
+                    faultedOrTerminated ||
+                    backend == null ||
+                    backend.IsFaulted ||
+                    !ReferenceEquals(sender, breakpointManager))
                 {
-                    reason = "changed",
-                    breakpoint = ToDapBreakpoint(item, source),
-                }));
+                    return;
+                }
+                InternalDebuggerLog.Write(
+                    item.Verified
+                        ? "unity-debugger.breakpoint.dap.status.bound"
+                        : "unity-debugger.breakpoint.dap.status.pending");
+                SendEvent(new Event(
+                    "breakpoint",
+                    new
+                    {
+                        reason = "changed",
+                        breakpoint = ToDapBreakpoint(item, source),
+                    }));
+            }
         }
 
         private void OnManagedFunctionBreakpointChanged(
             object? sender,
             ManagedFunctionBreakpointChangedEventArgs arguments)
         {
-            SendEvent(new Event(
-                "breakpoint",
-                new
+            lock (executionOrderLock)
+            {
+                if (
+                    faultedOrTerminated ||
+                    backend == null ||
+                    backend.IsFaulted ||
+                    !ReferenceEquals(sender, functionBreakpointManager))
                 {
-                    reason = "changed",
-                    breakpoint = ToDapFunctionBreakpoint(
-                        arguments.Breakpoint),
-                }));
+                    return;
+                }
+                SendEvent(new Event(
+                    "breakpoint",
+                    new
+                    {
+                        reason = "changed",
+                        breakpoint = ToDapFunctionBreakpoint(
+                            arguments.Breakpoint),
+                    }));
+            }
         }
 
         private static DapBreakpoint ToDapBreakpoint(

@@ -94,7 +94,7 @@
     },
     {
       "path": "extension/adapter/win32-x64/UnityDebuggerPure.exe",
-      "sha256": "2df04d9c4d9060ba6b238cb03ac62e9629993b06c0f87e9617e1a2cb68b559b2",
+      "sha256": "ce32730dba8ca87ae40ec372dac501460be2484d06b8d11abdfc3264ccb7b74b",
       "origin": "project",
       "license": "MIT"
     },

@@ -881,6 +881,126 @@ namespace UnityDebugger.Adapter.Tests.Dap
             }
         }
 
+        [Fact]
+        public async Task Late_breakpoint_status_events_after_fault_are_suppressed()
+        {
+            var fixture = Fixture();
+            fixture.Backend.BindAsPending = true;
+            fixture.Backend.StackTraceException = new BackendFaultedException(
+                "stackTrace",
+                ForceDisconnectOutcome.Succeeded,
+                triggeredIsolation: true);
+
+            AttachAndStop(fixture);
+
+            var setupMessages = Run(
+                fixture.Session,
+                Request("threads", new { }),
+                Request(
+                    "setBreakpoints",
+                    new
+                    {
+                        source = new { path = fixture.SourcePath },
+                        breakpoints = new[] { new { line = 27 } },
+                    }),
+                Request(
+                    "setFunctionBreakpoints",
+                    new
+                    {
+                        breakpoints = new[] { new { name = "Player.Update" } },
+                    }));
+
+            Assert.True(Required<bool>(
+                Response(setupMessages, "setBreakpoints")["success"]));
+            Assert.True(Required<bool>(
+                Response(setupMessages, "setFunctionBreakpoints")["success"]));
+
+            var breakpointManagerField = typeof(UnityDebugSession).GetField(
+                "breakpointManager",
+                System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic)!;
+            var functionBreakpointManagerField = typeof(UnityDebugSession).GetField(
+                "functionBreakpointManager",
+                System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic)!;
+            var onManagedBpChanged = typeof(UnityDebugSession).GetMethod(
+                "OnManagedBreakpointChanged",
+                System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic)!;
+            var onManagedFnBpChanged = typeof(UnityDebugSession).GetMethod(
+                "OnManagedFunctionBreakpointChanged",
+                System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic)!;
+
+            var capturedBpManager = breakpointManagerField.GetValue(fixture.Session);
+            var capturedFnBpManager = functionBreakpointManagerField.GetValue(fixture.Session);
+
+            // Trigger inspection fault which transitions session to faulted/terminated.
+            using (var input = new MemoryStream())
+            using (var output = new SynchronizedMemoryStream())
+            {
+                var request = Request(
+                    "stackTrace",
+                    new { threadId = 1, startFrame = 0, levels = 20 });
+                var json = request.ToString(Formatting.None);
+                var body = Encoding.UTF8.GetBytes(json);
+                var header = Encoding.ASCII.GetBytes(
+                    $"Content-Length: {body.Length}\r\n\r\n");
+                input.Write(header, 0, header.Length);
+                input.Write(body, 0, body.Length);
+                input.Position = 0;
+
+                await fixture.Session.Start(input, output);
+
+                // Simulate late status callbacks arriving right after fault/termination
+                // (e.g., from a thread that had already exited BreakpointManager.bindingLock).
+                fixture.Backend.RaiseBreakpointChanged(
+                    new BackendBreakpointChangedEventArgs(
+                        new BackendBoundBreakpoint(1, true, 27, null)));
+                onManagedBpChanged.Invoke(
+                    fixture.Session,
+                    new object?[]
+                    {
+                        capturedBpManager,
+                        new UnityDebugger.Adapter.Breakpoints.ManagedBreakpointChangedEventArgs(
+                            new UnityDebugger.Adapter.Breakpoints.ManagedBreakpoint(
+                                1,
+                                fixture.SourcePath,
+                                27,
+                                null,
+                                null,
+                                null,
+                                1,
+                                true,
+                                null)),
+                    });
+                onManagedFnBpChanged.Invoke(
+                    fixture.Session,
+                    new object?[]
+                    {
+                        capturedFnBpManager,
+                        new UnityDebugger.Adapter.Breakpoints.ManagedFunctionBreakpointChangedEventArgs(
+                            new UnityDebugger.Adapter.Breakpoints.ManagedFunctionBreakpoint(
+                                2,
+                                "Player.Update",
+                                true,
+                                null)),
+                    });
+
+                var messages = ParseMessages(output.Snapshot());
+                Assert.Contains(
+                    messages,
+                    item =>
+                        OptionalText(item["type"]) == "event" &&
+                        OptionalText(item["event"]) == "terminated");
+                Assert.DoesNotContain(
+                    messages,
+                    item =>
+                        OptionalText(item["type"]) == "event" &&
+                        OptionalText(item["event"]) == "breakpoint");
+            }
+        }
+
         private static InspectionFixture Fixture()
         {
             var workspace = FindWorkspace();
